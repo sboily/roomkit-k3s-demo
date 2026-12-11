@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: turn}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: turn}}
+  template:
+    metadata: {labels: {app: turn}}
+    spec:
+      containers:
+        - name: relay
+          image: roomkit-k3s-demo:local
+          command: ["/usr/bin/turnserver"]
+          args: ["-n", "--no-cli", "--userdb=/tmp/turn.sqlite", "--no-tls", "--no-dtls", "--no-tcp-relay", "--fingerprint", "--lt-cred-mech", "--realm=roomkit", "--user=roomkit:$(TURN_PASSWORD)", "--listening-ip=0.0.0.0", "--relay-ip=$(POD_IP)", "--min-port=49160", "--max-port=50160", "--no-multicast-peers", "--log-file=stdout", "--pidfile=/tmp/turn.pid"]
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: TURN_PASSWORD
+              valueFrom: {secretKeyRef: {name: turn, key: password}}
+          readinessProbe: {tcpSocket: {port: 3478}}
+          resources: {requests: {cpu: 50m, memory: 32Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: turn}
+spec:
+  selector: {app: turn}
+  ports: [{port: 3478, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: worker}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: worker}}
+  template:
+    metadata: {labels: {app: worker}}
+    spec:
+      containers:
+        - name: worker
+          image: roomkit-k3s-demo:local
+          args: ["worker"]
+          envFrom:
+            - configMapRef: {name: settings}
+            - secretRef: {name: openai}
+          readinessProbe: {httpGet: {path: /ready, port: 8081}, periodSeconds: 3}
+          resources: {requests: {cpu: 100m, memory: 64Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: gateway}}
+  template:
+    metadata: {labels: {app: gateway}}
+    spec:
+      containers:
+        - name: gateway
+          image: roomkit-k3s-demo:local
+          args: ["gateway"]
+          envFrom:
+            - configMapRef: {name: settings}
+            - secretRef: {name: openai}
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: TURN_PASSWORD
+              valueFrom: {secretKeyRef: {name: turn, key: password}}
+          readinessProbe: {httpGet: {path: /ready, port: 8080}, periodSeconds: 3}
+          resources: {requests: {cpu: 100m, memory: 96Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gateway}
+spec:
+  selector: {app: gateway}
+  ports: [{port: 8080}]

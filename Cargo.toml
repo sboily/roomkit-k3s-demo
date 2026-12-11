@@ -1,0 +1,25 @@
+[package]
+name = "roomkit-k3s-agent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+roomkit = { git = "https://github.com/roomkit-live/roomkit-rs", rev = "07059c749f2463a0473fb9282262b1eea99d3925" }
+roomkit-ai = { git = "https://github.com/roomkit-live/roomkit-rs", rev = "07059c749f2463a0473fb9282262b1eea99d3925" }
+roomkit-providers-redis = { git = "https://github.com/roomkit-live/roomkit-providers", rev = "4e0071e7472403ba3e5347dbaa66391c1b4dae60" }
+roomkit-providers-openai = { git = "https://github.com/roomkit-live/roomkit-providers", rev = "4e0071e7472403ba3e5347dbaa66391c1b4dae60" }
+serde_json = "1"
+bytes = "1"
+base64 = "0.22"
+hound = "3.5"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
+roomkit-providers-webrtc = { git = "https://github.com/roomkit-live/roomkit-providers", rev = "4e0071e7472403ba3e5347dbaa66391c1b4dae60" }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,7 @@
+/target/
+
+.env
+.kubeconfig
+.ruff_cache/
+__pycache__/
+.tools/

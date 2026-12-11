@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+cluster=${CLUSTER:-roomkit-demo}
+namespace=${NAMESPACE:-roomkit-demo}
+image=${IMAGE:-roomkit-k3s-demo:local}
+
+kube() { kubectl -n "$namespace" "$@"; }
+ensure_k3d() {
+  if command -v k3d >/dev/null; then return; fi
+  local target checksum tmp
+  case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) target=darwin-arm64; checksum=fe106541d5d0a3f18debcd4d432a16f8c0ce3e6ddc06f8fbb6f696a122313e00 ;;
+    Darwin/x86_64) target=darwin-amd64; checksum=b4aabc37534f95b9c764e7823f2df923f50d57600837aa60a06266cce47db732 ;;
+    Linux/aarch64|Linux/arm64) target=linux-arm64; checksum=03cde5cf23e6e8e67de5a039ecf26e5b85aca82fba3e5d13dadf904cd218a250 ;;
+    Linux/x86_64) target=linux-amd64; checksum=06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0 ;;
+    *) echo 'Install k3d for this architecture.' >&2; return 1 ;;
+  esac
+  mkdir -p .tools
+  if [[ ! -x .tools/k3d || $(openssl dgst -sha256 -r .tools/k3d | cut -d' ' -f1) != "$checksum" ]]; then
+    tmp=$(mktemp .tools/k3d.XXXXXX)
+    if ! curl -fL --retry 2 "https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-$target" -o "$tmp" ||
+        [[ $(openssl dgst -sha256 -r "$tmp" | cut -d' ' -f1) != "$checksum" ]]; then
+      rm -f "$tmp"; echo 'Could not verify the k3d download.' >&2; return 1
+    fi
+    chmod 755 "$tmp"; mv "$tmp" .tools/k3d
+  fi
+  export PATH="$PWD/.tools:$PATH"
+}
+local_config() {
+  if [[ -z ${KUBECONFIG:-} && -f .kubeconfig ]]; then export KUBECONFIG="$PWD/.kubeconfig"; fi
+}
+apply_generated() { kube apply --server-side --field-manager=roomkit-demo -f -; }
+apply_image() {
+  [[ "$image" =~ ^[a-zA-Z0-9._/:@-]+$ ]] || { echo 'Invalid image reference' >&2; return 1; }
+  sed "s|roomkit-k3s-demo:local|$image|g" "$1" | kube apply -f -
+}
+nodeports() {
+  kube patch svc gateway --type=merge -p '{"spec":{"type":"NodePort","ports":[{"port":8080,"targetPort":8080,"nodePort":30080}]}}'
+  kube patch svc turn --type=merge -p '{"spec":{"type":"NodePort","ports":[{"port":3478,"targetPort":3478,"nodePort":30478}]}}'
+}
+deploy() {
+  local mode=${MODE:-fixture} base key password
+  case "$mode" in
+    fixture) key=fixture; base=http://fixture:8080/v1 ;;
+    openai) key=${OPENAI_API_KEY:?Export OPENAI_API_KEY for MODE=openai}; base=https://api.openai.com/v1 ;;
+    *) echo 'MODE must be fixture or openai' >&2; return 2 ;;
+  esac
+  kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
+  printf '%s' "$key" | kube create secret generic openai --from-file=OPENAI_API_KEY=/dev/stdin --dry-run=client -o yaml | apply_generated
+  if ! kube get secret turn >/dev/null 2>&1; then
+    password=$(openssl rand -hex 24)
+    printf '%s' "$password" | kube create secret generic turn --from-file=password=/dev/stdin
+  fi
+  kube create configmap settings --from-literal="DEMO_MODE=$mode" --from-literal="OPENAI_BASE_URL=$base" \
+    --from-literal="CHAT_MODEL=${CHAT_MODEL:-gpt-5.4-mini}" --from-literal="REDIS_URL=redis://redis:6379" \
+    --from-literal="TURN_URL=${TURN_URL:-turn:127.0.0.1:3478?transport=tcp}" --dry-run=client -o yaml | apply_generated
+  kube apply -f k8s/redis.yaml
+  kube rollout status deployment/redis --timeout=240s
+  if [[ "$mode" == fixture ]]; then apply_image k8s/fixture.yaml; fi
+  apply_image k8s/platform.yaml
+  # Environment variables and locally rebuilt images are read on pod startup.
+  kube rollout restart deployment/{gateway,worker}
+  if [[ "$mode" == fixture ]]; then kube rollout restart deployment/fixture; fi
+  for svc in turn worker gateway; do kube rollout status "deployment/$svc" --timeout=240s; done
+  if [[ "$mode" == fixture ]]; then kube rollout status deployment/fixture --timeout=240s; fi
+}
+case "${1:-}" in
+  up)
+    ensure_k3d
+    if ! k3d cluster list --no-headers | awk '{print $1}' | grep -Fxq "$cluster"; then
+      k3d cluster create "$cluster" --kubeconfig-update-default=false --kubeconfig-switch-context=false --k3s-arg '--disable=traefik@server:0' \
+        -p '127.0.0.1:8080:30080@loadbalancer' -p '127.0.0.1:3478:30478@loadbalancer'
+    fi
+    umask 077
+    k3d kubeconfig get "$cluster" > .kubeconfig
+    export KUBECONFIG="$PWD/.kubeconfig"
+    if [[ -z ${IMAGE:-} ]]; then
+      docker buildx build --builder "${BUILDX_BUILDER:-$(docker context show)}" --provenance=false --load -t "$image" .
+      k3d image import "$image" -c "$cluster" --mode direct
+    fi
+    deploy
+    nodeports
+    echo "Open http://127.0.0.1:8080" ;;
+  down)
+    ensure_k3d
+    k3d cluster delete "$cluster" ;;
+  deploy) deploy ;;
+  kube) local_config; shift; kube "$@" ;;
+  nodeports) local_config; nodeports ;;
+  forward)
+    local_config
+    logs=$(mktemp -d)
+    web='' relay=''
+    trap '[[ -z "$web" ]] || kill "$web" 2>/dev/null || true; [[ -z "$relay" ]] || kill "$relay" 2>/dev/null || true; rm -rf "$logs"' EXIT
+    trap 'exit 0' INT TERM
+    # Some API servers close a port-forward when one TURN/TCP client resets.
+    # Restore that listener for the next call while keeping the chat connection.
+    kubectl -n "$namespace" port-forward service/gateway 8080:8080 & web=$!
+    while kill -0 "$web" 2>/dev/null; do
+      kubectl -n "$namespace" port-forward service/turn 3478:3478 >"$logs/turn" 2>&1 & relay=$!
+      while kill -0 "$web" 2>/dev/null && kill -0 "$relay" 2>/dev/null; do sleep 1; done
+      if ! kill -0 "$web" 2>/dev/null; then break; fi
+      wait "$relay" || true
+      relay=''
+      if ! grep -q 'Forwarding from' "$logs/turn"; then cat "$logs/turn" >&2; exit 1; fi
+      echo 'Reconnecting the TURN port-forward…' >&2
+    done
+    exit 1 ;;
+  *) echo 'Usage: ./demo up | down | deploy | nodeports | forward | kube <kubectl arguments>' >&2; exit 2 ;;
+esac

@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fixture}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: fixture}}
+  template:
+    metadata: {labels: {app: fixture}}
+    spec:
+      containers:
+        - name: openai-fixture
+          image: roomkit-k3s-demo:local
+          args: ["fixture"]
+          readinessProbe: {tcpSocket: {port: 8080}}
+          resources: {requests: {cpu: 50m, memory: 32Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fixture}
+spec:
+  selector: {app: fixture}
+  ports: [{port: 8080}]

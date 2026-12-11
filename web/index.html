@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoomKit sur k3s</title>
+<style>
+:root{color-scheme:light;font:17px/1.5 "IBM Plex Sans",system-ui,sans-serif;color:#183032;background:#f4f3ee}
+body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3rem)} h1{font-size:clamp(2rem,6vw,4rem);line-height:1.05;margin:0 0 .75rem}
+header{border-bottom:2px solid #254b49;padding-bottom:1rem} main{background:#fff;border:1px solid #bdd0ca;padding:1.3rem;margin:1.3rem 0}
+#events{min-height:9rem;max-height:48vh;overflow:auto;padding:0;list-style:none} li{margin:.8rem 0;overflow-wrap:anywhere}
+label, strong{font-weight:650} input,button{font:inherit;padding:.6rem .85rem;border:1px solid #456663;border-radius:4px}
+form,section{display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0} input{flex:1;min-width:10rem}button{cursor:pointer;background:#155d56;color:white}button:disabled{background:#dbe5e2;color:#4e6260;cursor:default} #route{font: .82rem/1.6 "IBM Plex Mono",monospace;overflow-wrap:anywhere}
+</style><script src="/app.js" defer></script></head>
+<body><header><h1>RoomKit sur k3s</h1><div id="route" aria-live="polite">Connexion à la passerelle…</div></header>
+<main><ul id="events" role="log" aria-live="polite"></ul>
+<form><input id="text" aria-label="Message" placeholder="Sur quel pod tournes-tu ?" maxlength="2000" required><button id="send" disabled>Envoyer</button></form>
+<section><button id="mic" disabled>Connecter le micro</button><button id="talk" disabled>Parler</button></section>
+<p id="state" role="status"></p><audio id="player" autoplay></audio></main></body></html>
