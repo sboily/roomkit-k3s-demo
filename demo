@@ -64,7 +64,8 @@ deploy() {
     --from-literal="TURN_URL=${TURN_URL:-turn:127.0.0.1:3478?transport=tcp}" --dry-run=client -o yaml | apply_generated
   kube apply -f k8s/redis.yaml
   kube rollout status deployment/redis --timeout=240s
-  if [[ "$mode" == fixture ]]; then apply_image k8s/fixture.yaml; fi
+  # The fixture stands in for OpenAI: in openai mode, nothing calls it.
+  if [[ "$mode" == fixture ]]; then apply_image k8s/fixture.yaml; else kube delete -f k8s/fixture.yaml --ignore-not-found; fi
   apply_image k8s/platform.yaml
   # Environment variables and locally rebuilt images are read on pod startup.
   kube rollout restart deployment/{gateway,worker}
