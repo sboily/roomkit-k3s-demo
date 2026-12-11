@@ -39,7 +39,8 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env,
-    sync::{Arc, Mutex, PoisonError},
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinSet};
@@ -53,23 +54,31 @@ const VOICE_INSTRUCTION: &str = "Act on the user's most recent request in the vo
 The voice agent will speak your answer: one or two short sentences, no list, no formatting. \
 Name a pod only by the part after its last hyphen, such as p9rtm.";
 
-/// What the gateway knows of a connected visitor: where their browser
-/// reads, and their voice session while a call is live.
-struct Visitor {
-    out: mpsc::Sender<Outbound>,
-}
+/// What the agent hears when a crash cost it a chat turn.
+const REPLAY: &str = "The worker that was answering the user's last message crashed before it finished. Answer that message now.";
 
-/// A visitor's voice line: the WebRTC peer of the current call, the calls'
-/// count, which numbers each call's frames so that the page can tell the
-/// last frames of a call it hung up, and the tasks running the calls'
-/// GPT-Live sessions.
-#[derive(Default)]
-struct Line {
-    peer: Option<Arc<WebRtcConnection>>,
-    calls: u64,
-    sessions: JoinSet<()>,
+/// Where each visitor's browser reads, by room. A visit enters and leaves;
+/// the room's hook and the voice's turns look it up.
+#[derive(Clone, Default)]
+struct Visitors(Arc<Mutex<HashMap<String, mpsc::Sender<Outbound>>>>);
+
+impl Visitors {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Outbound>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(&self, room: &RoomId, out: mpsc::Sender<Outbound>) {
+        self.map().insert(room.as_str().to_owned(), out);
+    }
+
+    fn leave(&self, room: &RoomId) {
+        self.map().remove(room.as_str());
+    }
+
+    fn outbox(&self, room: &RoomId) -> Option<mpsc::Sender<Outbound>> {
+        self.map().get(room.as_str()).cloned()
+    }
 }
-type Visitors = Arc<Mutex<HashMap<String, Visitor>>>;
 
 #[derive(Clone)]
 struct App {
@@ -84,6 +93,31 @@ struct App {
 }
 
 pub async fn run(backend: RedisTurnBackend) -> Result<()> {
+    let visitors = Visitors::default();
+    let (kit, voice) = kit(&backend, &visitors)?;
+    let app = App {
+        kit: kit.clone(),
+        backend,
+        voice,
+        media: Media::connect().await?,
+        visitors,
+        pod: env::var("HOSTNAME")?,
+        relay: relay()?,
+        mode: env::var("DEMO_MODE").unwrap_or_else(|_| "openai".into()),
+    };
+    axum::serve(
+        tokio::net::TcpListener::bind(crate::address("PORT", 8080)).await?,
+        routes(app),
+    )
+    .with_graceful_shutdown(crate::shutdown())
+    .await?;
+    kit.close().await?;
+    Ok(())
+}
+
+/// The gateway's kit: the chat, the voice, and the agent whose turns run
+/// on the workers. What the room says reaches the visitors' browsers.
+fn kit(backend: &RedisTurnBackend, visitors: &Visitors) -> Result<(RoomKit, RealtimeVoiceChannel)> {
     let kit = RoomKit::new(RoomKitOptions {
         turn_backend: Some(TurnBackendHandle::new(Arc::new(backend.clone()))),
         ..Default::default()
@@ -100,9 +134,6 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
         serializes_room_turns: true,
         ..ChannelDeclaration::new("assistant".parse()?)
     })?;
-    let pod = env::var("HOSTNAME")?;
-    let media = Media::connect().await?;
-    let visitors = Visitors::default();
     let voice = voice_channel(WorkerReasoning {
         kit: kit.clone(),
         backend: backend.clone(),
@@ -121,23 +152,21 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
             ..Default::default()
         },
     )?;
-    let relay = match env::var("TURN_URL") {
-        Ok(url) => {
-            json!({"iceServers":[{"urls":url,"username":"roomkit","credential":env::var("TURN_PASSWORD")?}],"iceTransportPolicy":"relay"})
-        }
-        Err(_) => json!({}),
+    Ok((kit, voice))
+}
+
+/// The TURN relay the browser's calls go through, when the cluster runs one.
+fn relay() -> Result<Value> {
+    let Ok(url) = env::var("TURN_URL") else {
+        return Ok(json!({}));
     };
-    let app = App {
-        kit: kit.clone(),
-        backend,
-        voice,
-        media,
-        visitors,
-        pod,
-        relay,
-        mode: env::var("DEMO_MODE").unwrap_or_else(|_| "openai".into()),
-    };
-    let routes = Router::new()
+    Ok(
+        json!({"iceServers":[{"urls":url,"username":"roomkit","credential":env::var("TURN_PASSWORD")?}],"iceTransportPolicy":"relay"}),
+    )
+}
+
+fn routes(app: App) -> Router {
+    Router::new()
         .route("/", get(async || Html(include_str!("../web/index.html"))))
         .route(
             "/app.js",
@@ -148,42 +177,27 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
                 )
             }),
         )
-        .route(
-            "/ready",
-            get(|State(app): State<App>| async move {
-                match app.kit.executors().await {
-                    Ok(workers)
-                        if workers.iter().any(|w| {
-                            w.online && w.hosts.as_ref().is_some_and(|h| h.contains("assistant"))
-                        }) =>
-                    {
-                        StatusCode::OK
-                    }
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                }
-            }),
-        )
-        .route(
-            "/config",
-            get(|State(app): State<App>| async move {
-                (
-                    [(header::CACHE_CONTROL, "no-store")],
-                    Json(json!({"mode":app.mode,"rtc":app.relay})),
-                )
-            }),
-        )
+        .route("/ready", get(ready))
+        .route("/config", get(config))
         .route("/fonts/{name}", get(font))
         .route("/media/{id}", get(image))
         .route("/ws", get(upgrade))
-        .with_state(app);
-    axum::serve(
-        tokio::net::TcpListener::bind(crate::address("PORT", 8080)).await?,
-        routes,
+        .with_state(app)
+}
+
+/// Ready while a worker takes the agent's turns.
+async fn ready(State(app): State<App>) -> StatusCode {
+    match workers(&app.kit).await {
+        Ok(pool) if !pool.is_empty() => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn config(State(app): State<App>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"mode":app.mode,"rtc":app.relay})),
     )
-    .with_graceful_shutdown(crate::shutdown())
-    .await?;
-    kit.close().await?;
-    Ok(())
 }
 
 /// GPT-Live listens and speaks; each delegation it makes goes to the
@@ -227,23 +241,16 @@ impl ReasoningBackend for WorkerReasoning {
     fn run(&self, request: ReasoningRequest) -> ReasoningStream<'_> {
         Box::pin(futures_util::stream::once(async move {
             let room = request.session.room_id.clone();
+            println!(
+                "{} · voice delegation \"{}\" → turn",
+                crate::tag(Some(&room)),
+                asked(&request)
+            );
             let options = RenderTranscriptRequestOptions {
                 instruction: VOICE_INSTRUCTION.into(),
             };
-            let asked = request
-                .transcript
-                .iter()
-                .rev()
-                .find(|line| line.role == TranscriptionRole::User)
-                .map_or_else(String::new, |line| crate::clip(&line.text, 80));
-            println!(
-                "{} · voice delegation \"{asked}\" → turn",
-                crate::tag(Some(&room))
-            );
             let words = render_transcript_request(&request.transcript, request.first, &options);
-            let out = lock(&self.visitors)
-                .get(room.as_str())
-                .map(|v| v.out.clone());
+            let out = self.visitors.outbox(&room);
             if let Some(out) = &out {
                 let _ = out.send(Outbound::Working { via: Via::Voice }).await;
             }
@@ -256,41 +263,84 @@ impl ReasoningBackend for WorkerReasoning {
                     instruct(&self.kit, &room, via, words.clone()),
                 )
             };
-            let mut outcome = ask(Via::Voice).await;
-            if let Err(error) = &outcome
-                && error.is::<WorkerLost>()
-            {
-                let frame = lost(&room, Via::Voice, error);
-                if let Some(out) = &out {
-                    let _ = out.send(frame).await;
-                }
-                outcome = ask(Via::Replay).await;
+            let outcome = replayed(
+                &room,
+                Via::Voice,
+                out.as_ref(),
+                ask(Via::Voice),
+                ask(Via::Replay),
+            )
+            .await;
+            let frame = ended(&room, Via::Voice, start, &outcome);
+            if let Some(out) = &out {
+                let _ = out.send(frame).await;
             }
-            match outcome {
-                Ok((answer, served, moved)) => {
-                    if let Some(out) = out {
-                        let _ = out
-                            .send(turn_frame(&room, Via::Voice, &served, moved, start))
-                            .await;
-                    }
-                    Ok(ReasoningOutput {
-                        text: answer,
-                        spoken: true,
-                        is_final: true,
-                    })
-                }
-                Err(error) => {
-                    eprintln!("{} · voice turn failed: {error:#}", crate::tag(Some(&room)));
-                    if let Some(out) = out {
-                        let _ = out
-                            .send(problem(Problem::VoiceTurnFailed, "the voice turn failed"))
-                            .await;
-                    }
-                    Err(ChannelError::from(error.to_string()))
-                }
-            }
+            outcome
+                .map(|(text, ..)| ReasoningOutput {
+                    text,
+                    spoken: true,
+                    is_final: true,
+                })
+                .map_err(|error| ChannelError::from(error.to_string()))
         }))
     }
+}
+
+/// The user's last words in a delegation, for the pod's log.
+fn asked(request: &ReasoningRequest) -> String {
+    request
+        .transcript
+        .iter()
+        .rev()
+        .find(|line| line.role == TranscriptionRole::User)
+        .map_or_else(String::new, |line| crate::clip(&line.text, 80))
+}
+
+/// A turn whose worker died runs once more, on a live worker: the page
+/// hears that the turn was lost, then gets the replay's outcome.
+async fn replayed<T>(
+    room: &RoomId,
+    via: Via,
+    out: Option<&mpsc::Sender<Outbound>>,
+    turn: impl Future<Output = Result<T>>,
+    replay: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match turn.await {
+        Err(error) if error.is::<WorkerLost>() => {
+            let frame = lost(room, via, &error);
+            if let Some(out) = out {
+                let _ = out.send(frame).await;
+            }
+            replay.await
+        }
+        outcome => outcome,
+    }
+}
+
+/// Hand a message to the room and wait for its turn: the message's id, and
+/// the answers the turn returned.
+async fn decided(
+    kit: &RoomKit,
+    room: &RoomId,
+    message: InboundMessage,
+) -> Result<(EventId, Vec<RoomEvent>)> {
+    let options = ProcessInboundOptions {
+        room_id: Some(room.clone()),
+        ..Default::default()
+    };
+    let result = kit.process_inbound(message, options).await?;
+    settled(result.blocked, result.error.as_ref())?;
+    let event = result
+        .event
+        .ok_or_else(|| anyhow!("the room did not decide the message"))?;
+    Ok((event.id, result.response_events))
+}
+
+/// One chat message, answered on the worker Redis places the room on.
+async fn turn(kit: &RoomKit, room: &RoomId, content: EventContent) -> Result<((), EventId)> {
+    let message = InboundMessage::new("chat".parse()?, "guest", content);
+    let (id, _) = decided(kit, room, message).await?;
+    Ok(((), id))
 }
 
 /// One instruction to the room's agent: the room never stores it, only the
@@ -306,42 +356,24 @@ async fn instruct(
     // Tells the worker's log why the turn runs: a voice delegation, or a replay.
     message.metadata.insert("via".into(), via.as_str().into());
     message.addressed_to = Some(vec!["assistant".parse()?]);
-    let result = kit
-        .process_inbound(
-            message,
-            ProcessInboundOptions {
-                room_id: Some(room.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    settled(result.blocked, result.error.as_ref())?;
-    let id = result
-        .event
-        .ok_or_else(|| anyhow!("instruction not decided"))?
-        .id;
-    // The turn's answers, else the room's latest events, oldest first.
-    let mut events = result.response_events;
+    let (id, mut events) = decided(kit, room, message).await?;
+    // The turn's answers, else the room's latest events.
     if !events.iter().any(|e| e.responds_to.as_ref() == Some(&id)) {
-        let recent = ListEventsOptions {
-            limit: 100,
-            newest_first: true,
-            ..Default::default()
-        };
-        events = kit.store().list_events(room, recent).await?;
-        events.reverse();
+        events = recent(kit, room).await?;
     }
+    Ok((answer_of(&events, &id)?, id))
+}
+
+/// The agent's answer to `id`, in words: its messages' text, or, when it
+/// only drew, where the picture is.
+fn answer_of(events: &[RoomEvent], id: &EventId) -> Result<String> {
     let answers: Vec<&RoomEvent> = events
         .iter()
-        .filter(|e| e.responds_to.as_ref() == Some(&id) && e.r#type == EventType::Message)
+        .filter(|e| e.responds_to.as_ref() == Some(id) && e.r#type == EventType::Message)
         .collect();
     let answer = answers
         .iter()
-        .filter_map(|e| match &e.content {
-            EventContent::Text(text) => Some(text.body.trim()),
-            EventContent::Media(image) => image.caption.as_deref().map(str::trim),
-            _ => None,
-        })
+        .filter_map(|e| words_of(&e.content))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -350,25 +382,39 @@ async fn instruct(
             .iter()
             .any(|e| matches!(e.content, EventContent::Media(_)))
     {
-        return Ok(("The picture is in the chat.".into(), id));
+        return Ok("The picture is in the chat.".into());
     }
     ensure!(!answer.is_empty(), "the agent gave no answer");
-    Ok((answer, id))
+    Ok(answer)
+}
+
+fn words_of(content: &EventContent) -> Option<&str> {
+    match content {
+        EventContent::Text(text) => Some(text.body.trim()),
+        EventContent::Media(image) => image.caption.as_deref().map(str::trim),
+        _ => None,
+    }
+}
+
+/// The room's latest events, oldest first.
+async fn recent(kit: &RoomKit, room: &RoomId) -> Result<Vec<RoomEvent>> {
+    let options = ListEventsOptions {
+        limit: 100,
+        newest_first: true,
+        ..Default::default()
+    };
+    let mut events = kit.store().list_events(room, options).await?;
+    events.reverse();
+    Ok(events)
 }
 
 /// The worker that answered `id`: roomkit stamps the turn's last message
 /// with the executor that ran it.
 async fn executor_of(kit: &RoomKit, room: &RoomId, id: &EventId) -> Result<Option<String>> {
-    let recent = ListEventsOptions {
-        limit: 100,
-        newest_first: true,
-        ..Default::default()
-    };
-    Ok(kit
-        .store()
-        .list_events(room, recent)
+    Ok(recent(kit, room)
         .await?
         .into_iter()
+        .rev()
         .filter(|e| e.responds_to.as_ref() == Some(id))
         .find_map(|e| e.metadata.get("executor_id")?.as_str().map(str::to_owned)))
 }
@@ -388,7 +434,7 @@ async fn workers(kit: &RoomKit) -> Result<Vec<String>> {
         .executors()
         .await?
         .into_iter()
-        .filter(|w| w.online && w.hosts.as_ref().is_some_and(|h| h.contains("assistant")))
+        .filter(crate::takes_turns)
         .map(|w| w.executor_id)
         .collect();
     names.sort();
@@ -424,67 +470,67 @@ async fn placed<T>(
     Ok((value, served, moved))
 }
 
-/// Tell the browser, and the pod's log, which worker served a turn.
-fn turn_frame(
+/// What a finished turn tells the page, and the pod's log: the worker that
+/// served it and the one the room moves to, or that it failed.
+fn ended<T>(
     room: &RoomId,
     via: Via,
-    served: &str,
-    moved: Option<String>,
     start: Instant,
+    outcome: &Result<(T, String, Option<String>)>,
 ) -> Outbound {
+    let tag = crate::tag(Some(room));
+    let (served, moved) = match outcome {
+        Ok((_, served, moved)) => (served, moved),
+        Err(error) => {
+            eprintln!("{tag} · {via} turn failed: {error:#}");
+            return match via {
+                Via::Voice => problem(Problem::VoiceTurnFailed, "the voice turn failed"),
+                _ => problem(Problem::TurnFailed, "the turn failed"),
+            };
+        }
+    };
     let ms = start.elapsed().as_millis() as u64;
-    println!(
-        "{} · {via} turn served by {served} in {ms} ms",
-        crate::tag(Some(room))
-    );
-    if let Some(next) = &moved {
-        println!("{} · room now held by {next}", crate::tag(Some(room)));
+    println!("{tag} · {via} turn served by {served} in {ms} ms");
+    if let Some(next) = moved {
+        println!("{tag} · room now held by {next}");
     }
     Outbound::Turn {
         via,
-        worker: served.to_owned(),
-        moved,
+        worker: served.clone(),
+        moved: moved.clone(),
         ms,
     }
-}
-
-fn lock(visitors: &Visitors) -> std::sync::MutexGuard<'_, HashMap<String, Visitor>> {
-    visitors.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The room's messages reach the visitor's browser: what they wrote and what
 /// the agent answered. Spoken words reach it over the call's data channel
 /// instead, in the order they were said.
 fn forward(visitors: &Visitors, event: &RoomEvent) {
-    let Some(out) = lock(visitors)
-        .get(event.room_id.as_str())
-        .map(|v| v.out.clone())
-    else {
-        return;
-    };
-    let channel = event.source.channel_id.as_str();
-    if event.r#type == EventType::ToolCallStart {
-        if let EventContent::ToolCall(tool) = &event.content {
-            let _ = out.try_send(Outbound::Tool {
-                name: tool.tool_name.clone(),
-            });
-        }
-        return;
-    }
-    if event.r#type != EventType::Message {
-        return;
-    }
-    // The agent's answer to a voice delegation is spoken by GPT-Live, whose words the chat shows.
-    if channel == "assistant"
-        && event.metadata.contains_key("instruction")
-        && matches!(event.content, EventContent::Text(_))
+    if let Some(frame) = frame_of(event)
+        && let Some(out) = visitors.outbox(&event.room_id)
     {
-        return;
+        let _ = out.try_send(frame);
     }
-    let who = match channel {
+}
+
+/// The frame a room event makes for the page, if the page shows it.
+fn frame_of(event: &RoomEvent) -> Option<Outbound> {
+    match (&event.r#type, &event.content) {
+        (EventType::ToolCallStart, EventContent::ToolCall(tool)) => Some(Outbound::Tool {
+            name: tool.tool_name.clone(),
+        }),
+        (EventType::Message, _) => message_of(event),
+        _ => None,
+    }
+}
+
+fn message_of(event: &RoomEvent) -> Option<Outbound> {
+    let who = match event.source.channel_id.as_str() {
         "chat" => Who::You,
+        // The agent's answer to a voice delegation is spoken by GPT-Live, whose words the call shows.
+        "assistant" if spoken(event) => return None,
         "assistant" => Who::Agent,
-        _ => return,
+        _ => return None,
     };
     let (text, image) = match &event.content {
         EventContent::Text(content) => (content.body.clone(), None),
@@ -495,9 +541,14 @@ fn forward(visitors: &Visitors, event: &RoomEvent) {
                 .strip_prefix(media::SCHEME)
                 .map(|id| format!("/media/{id}")),
         ),
-        _ => return,
+        _ => return None,
     };
-    let _ = out.try_send(Outbound::Message { who, text, image });
+    Some(Outbound::Message { who, text, image })
+}
+
+/// Whether the agent wrote this answer for the voice to speak.
+fn spoken(event: &RoomEvent) -> bool {
+    event.metadata.contains_key("instruction") && matches!(event.content, EventContent::Text(_))
 }
 
 async fn image(State(app): State<App>, Path(id): Path<String>) -> Response {
@@ -564,13 +615,115 @@ async fn send(socket: &mut WebSocket, frame: &Outbound) -> Result<()> {
     Ok(())
 }
 
+/// A visitor's stay, from the socket's opening to its end. The room goes
+/// with them, even when it failed to open.
 async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
     let room = app.kit.create_room(Default::default()).await?.id;
     let (out, mut outbox) = mpsc::channel(256);
-    lock(&app.visitors).insert(room.as_str().to_owned(), Visitor { out: out.clone() });
-    let mut line = Line::default();
-    let mut tasks = JoinSet::new();
-    let outcome = async {
+    app.visitors.enter(&room, out.clone());
+    let mut visit = Visit {
+        app: app.clone(),
+        room,
+        out,
+        line: Line::default(),
+        turns: JoinSet::new(),
+    };
+    let outcome = visit.serve(socket, &mut outbox).await;
+    // Nothing reads the outbox now: the tasks' last frames go nowhere.
+    drop(outbox);
+    visit.leave().await?;
+    outcome
+}
+
+/// A visitor on this gateway: their room, the queue to their browser,
+/// their voice line and their chat turns in flight.
+struct Visit {
+    app: App,
+    room: RoomId,
+    out: mpsc::Sender<Outbound>,
+    line: Line,
+    turns: JoinSet<()>,
+}
+
+/// A visitor's voice line: the WebRTC peer of the current call, the calls'
+/// count, which numbers each call's frames so that the page can tell the
+/// last frames of a call it hung up, and the tasks running the calls'
+/// GPT-Live sessions.
+#[derive(Default)]
+struct Line {
+    peer: Option<Arc<WebRtcConnection>>,
+    calls: u64,
+    sessions: JoinSet<()>,
+}
+
+impl Line {
+    async fn hang_up(&mut self) {
+        if let Some(peer) = self.peer.take() {
+            peer.close().await;
+        }
+    }
+
+    /// Hang up, then let each call end its GPT-Live session, a session
+    /// still opening included.
+    async fn end(&mut self) {
+        self.hang_up().await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while self.sessions.join_next().await.is_some() {}
+        })
+        .await;
+        self.sessions.shutdown().await;
+    }
+}
+
+impl Visit {
+    /// Open the room to the browser, then serve it until the socket closes
+    /// or stays idle for ten minutes. The browser shows the worker pool and
+    /// the room's holder as they change.
+    async fn serve(
+        &mut self,
+        socket: &mut WebSocket,
+        outbox: &mut mpsc::Receiver<Outbound>,
+    ) -> Result<()> {
+        self.open(socket).await?;
+        let (mut ticker, mut shown, mut seen) = (
+            tokio::time::interval(Duration::from_millis(1500)),
+            None,
+            Instant::now(),
+        );
+        loop {
+            tokio::select! {
+                frame = socket.recv() => {
+                    let Some(frame) = frame else { break };
+                    seen = Instant::now();
+                    match frame? {
+                        Message::Text(text) => {
+                            if let Some(reply) = self.reply(&text).await {
+                                send(socket, &reply).await?;
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                Some(frame) = outbox.recv() => send(socket, &frame).await?,
+                _ = ticker.tick() => {
+                    // A call talks over WebRTC, not this socket: it keeps the room open.
+                    if self.line.peer.is_some() {
+                        seen = Instant::now();
+                    }
+                    ensure!(seen.elapsed() < Duration::from_secs(600), "idle for ten minutes");
+                    if let Some(frame) = self.pool().await && Some(&frame) != shown.as_ref() {
+                        send(socket, &frame).await?;
+                        shown = Some(frame);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind the room's channels, then tell the browser it is open.
+    async fn open(&self, socket: &mut WebSocket) -> Result<()> {
         for (id, options) in [
             ("chat", AttachChannelOptions::default()),
             (
@@ -590,217 +743,191 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                 },
             ),
         ] {
-            app.kit.attach_channel(&room, &id.parse()?, options).await?;
+            self.app
+                .kit
+                .attach_channel(&self.room, &id.parse()?, options)
+                .await?;
         }
         let ready = Outbound::Ready {
-            gateway: app.pod.clone(),
-            room: room.as_str().to_owned(),
-            mode: app.mode.clone(),
+            gateway: self.app.pod.clone(),
+            room: self.room.as_str().to_owned(),
+            mode: self.app.mode.clone(),
         };
         send(socket, &ready).await?;
-        println!("{} · opened", crate::tag(Some(&room)));
-        // The browser shows the worker pool and the room's holder as they change.
-        let (mut ticker, mut shown, mut seen) = (
-            tokio::time::interval(Duration::from_millis(1500)),
-            None,
-            Instant::now(),
-        );
-        loop {
-            tokio::select! {
-                frame = socket.recv() => {
-                    let Some(frame) = frame else { break };
-                    seen = Instant::now();
-                    match frame? {
-                        Message::Text(text) => {
-                            let handled = match serde_json::from_str::<Inbound>(&text) {
-                                Ok(frame) => handle(app, &room, &out, &mut line, &mut tasks, frame).await,
-                                Err(error) => Err(error.into()),
-                            };
-                            match handled {
-                                Ok(Some(reply)) => send(socket, &reply).await?,
-                                Ok(None) => {}
-                                Err(error) => {
-                                    eprintln!("Room {room}: {error}");
-                                    let code = error.downcast_ref::<Refusal>().map_or(Problem::BadFrame, |r| r.0);
-                                    send(socket, &problem(code, &error.to_string())).await?;
-                                }
-                            }
-                        }
-                        Message::Close(_) => break,
-                        _ => {}
-                    }
-                }
-                Some(frame) = outbox.recv() => send(socket, &frame).await?,
-                _ = ticker.tick() => {
-                    // A call talks over WebRTC, not this socket: it keeps the room open.
-                    if line.peer.is_some() {
-                        seen = Instant::now();
-                    }
-                    ensure!(seen.elapsed() < Duration::from_secs(600), "idle for ten minutes");
-                    if let (Ok(pool), Ok(held)) = (workers(&app.kit).await, holder(&app.backend, &room).await) {
-                        let frame = Some(Outbound::Pool { workers: pool, holder: held });
-                        if frame != shown {
-                            if let Some(frame) = &frame {
-                                send(socket, frame).await?;
-                            }
-                            shown = frame;
-                        }
-                    }
-                }
+        println!("{} · opened", crate::tag(Some(&self.room)));
+        Ok(())
+    }
+
+    /// The worker pool and the room's holder, when both can be read.
+    async fn pool(&self) -> Option<Outbound> {
+        let workers = workers(&self.app.kit).await.ok()?;
+        let holder = holder(&self.app.backend, &self.room).await.ok()?;
+        Some(Outbound::Pool { workers, holder })
+    }
+
+    /// Act on one text frame from the browser: its reply, or the problem it
+    /// raised. A reply goes straight to the socket: the loop calling this is
+    /// the one that drains the outbox, so it never waits on it.
+    async fn reply(&mut self, text: &str) -> Option<Outbound> {
+        let handled = match serde_json::from_str::<Inbound>(text) {
+            Ok(frame) => self.handle(frame).await,
+            Err(error) => Err(error.into()),
+        };
+        handled.unwrap_or_else(|error| {
+            eprintln!("Room {}: {error}", self.room);
+            let code = error
+                .downcast_ref::<Refusal>()
+                .map_or(Problem::BadFrame, |r| r.0);
+            Some(problem(code, &error.to_string()))
+        })
+    }
+
+    async fn handle(&mut self, frame: Inbound) -> Result<Option<Outbound>> {
+        match frame {
+            Inbound::Offer { sdp } => self.offer(sdp).await.map(Some),
+            Inbound::Hangup => {
+                self.line.hang_up().await;
+                Ok(None)
+            }
+            Inbound::Chat { text, image } => {
+                self.chat(text, image).await?;
+                Ok(None)
             }
         }
-        Ok::<_, anyhow::Error>(())
     }
-    .await;
-    if let Some(peer) = line.peer.take() {
-        peer.close().await;
+
+    /// Answer a call's offer, one call at a time. The call's GPT-Live
+    /// session runs beside the socket until the peer closes.
+    async fn offer(&mut self, sdp: String) -> Result<Outbound> {
+        let line = &mut self.line;
+        // A call that ended on its own left its peer closed: it is over.
+        if line
+            .peer
+            .as_ref()
+            .is_some_and(|peer| peer.closed().now_or_never().is_some())
+        {
+            line.peer = None;
+        }
+        ensure!(
+            line.peer.is_none(),
+            Refusal(Problem::OneCall, "one call at a time")
+        );
+        let config = WebRtcConfig {
+            bind_address: (env::var("POD_IP")?.parse::<IpAddr>()?, 0).into(),
+            ..Default::default()
+        };
+        let (connection, answer) = WebRtcConnection::answer(sdp, config)
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        line.peer = Some(connection.clone());
+        line.calls += 1;
+        let number = line.calls;
+        let (app, room, out) = (self.app.clone(), self.room.clone(), self.out.clone());
+        line.sessions
+            .spawn(async move { call(app, room, out, connection, number).await });
+        Ok(Outbound::Answer {
+            sdp: answer,
+            call: number,
+        })
     }
-    // Nothing reads the outbox now: the tasks' last frames go nowhere.
-    drop(outbox);
-    // Let each call end its GPT-Live session, a session still opening
-    // included, then drop pending turns.
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while line.sessions.join_next().await.is_some() {}
-    })
-    .await;
-    line.sessions.shutdown().await;
-    tasks.shutdown().await;
-    lock(&app.visitors).remove(room.as_str());
-    // Detach while the binding exists so the workers release room state and Redis forgets placement.
-    let detached = app
-        .kit
-        .detach_channel(&room, &"assistant".parse()?, Default::default())
-        .await;
-    app.kit.close_room(&room, Default::default()).await?;
-    app.kit.store().delete_room(&room).await?;
-    detached?;
-    println!("{} · closed", crate::tag(Some(&room)));
-    outcome
+
+    /// A chat message becomes a turn of the room's agent, run beside the socket.
+    async fn chat(&mut self, text: String, image: Option<String>) -> Result<()> {
+        let content = content_of(&self.app.media, &self.room, text, image).await?;
+        println!(
+            "{} · chat {} → turn",
+            crate::tag(Some(&self.room)),
+            said(&content)
+        );
+        let (app, room, out) = (self.app.clone(), self.room.clone(), self.out.clone());
+        self.turns
+            .spawn(async move { chat_turn(app, room, out, content).await });
+        Ok(())
+    }
+
+    /// The visitor left: their calls end, their turns in flight stop, and
+    /// the room goes.
+    async fn leave(mut self) -> Result<()> {
+        self.line.end().await;
+        self.turns.shutdown().await;
+        let (kit, room) = (&self.app.kit, &self.room);
+        self.app.visitors.leave(room);
+        // Detach while the binding exists so the workers release room state and Redis forgets placement.
+        let detached = kit
+            .detach_channel(room, &"assistant".parse()?, Default::default())
+            .await;
+        kit.close_room(room, Default::default()).await?;
+        kit.store().delete_room(room).await?;
+        detached?;
+        println!("{} · closed", crate::tag(Some(room)));
+        Ok(())
+    }
 }
 
-/// Act on one frame from the browser. A reply goes straight to the socket:
-/// the loop calling this is the one that drains the outbox, so it never
-/// waits on it.
-async fn handle(
-    app: &App,
+/// What the visitor wrote, checked: a text, or a picture with its caption.
+async fn content_of(
+    media: &Media,
     room: &RoomId,
-    out: &mpsc::Sender<Outbound>,
-    line: &mut Line,
-    tasks: &mut JoinSet<()>,
-    frame: Inbound,
-) -> Result<Option<Outbound>> {
-    match frame {
-        Inbound::Offer { sdp } => {
-            // A call that ended on its own left its peer closed: it is over.
-            if line
-                .peer
-                .as_ref()
-                .is_some_and(|peer| peer.closed().now_or_never().is_some())
-            {
-                line.peer = None;
-            }
-            ensure!(
-                line.peer.is_none(),
-                Refusal(Problem::OneCall, "one call at a time")
-            );
-            let config = WebRtcConfig {
-                bind_address: (env::var("POD_IP")?.parse::<std::net::IpAddr>()?, 0).into(),
-                ..Default::default()
-            };
-            let (connection, answer) = WebRtcConnection::answer(sdp, config)
-                .await
-                .map_err(anyhow::Error::from_boxed)?;
-            line.peer = Some(connection.clone());
-            line.calls += 1;
-            let number = line.calls;
-            let (app, room, out) = (app.clone(), room.clone(), out.clone());
-            line.sessions
-                .spawn(async move { call(app, room, out, connection, number).await });
-            Ok(Some(Outbound::Answer {
-                sdp: answer,
-                call: number,
-            }))
-        }
-        Inbound::Hangup => {
-            if let Some(peer) = line.peer.take() {
-                peer.close().await;
-            }
-            Ok(None)
-        }
-        Inbound::Chat { text, image } => {
-            let text = text.trim().to_owned();
-            ensure!(
-                text.len() <= 4000,
-                Refusal(Problem::TooLong, "message too long")
-            );
-            let content: EventContent = match image {
-                Some(data) => {
-                    ensure!(
-                        data.len() <= media::MAX_BYTES / 3 * 4 + 4,
-                        Refusal(Problem::TooHeavy, "image too large")
-                    );
-                    let bytes = STANDARD.decode(data)?;
-                    let mime = media::sniff(&bytes).ok_or(Refusal(
-                        Problem::ImageType,
-                        "send a PNG, JPEG, WebP or GIF image",
-                    ))?;
-                    let mut image = app.media.put(room, &bytes, mime).await?;
-                    image.caption = Some(text).filter(|t| !t.is_empty());
-                    EventContent::Media(image)
-                }
-                None => {
-                    ensure!(!text.is_empty(), Refusal(Problem::Empty, "empty message"));
-                    TextContent::new(&text).into()
-                }
-            };
-            let said = match &content {
-                EventContent::Media(image) => format!("photo ({})", image.mime_type),
-                EventContent::Text(text) => format!("\"{}\"", crate::clip(&text.body, 80)),
-                _ => "message".into(),
-            };
-            println!("{} · chat {said} → turn", crate::tag(Some(room)));
-            let (app, room, out) = (app.clone(), room.clone(), out.clone());
-            tasks.spawn(async move {
-                let start = Instant::now();
-                let mut outcome = placed(
-                    &app.kit,
-                    &app.backend,
-                    &room,
-                    turn(&app.kit, &room, content),
-                )
-                .await;
-                if let Err(error) = &outcome
-                    && error.is::<WorkerLost>()
-                {
-                    let _ = out.send(lost(&room, Via::Chat, error)).await;
-                    // The user's message is in the room already: the agent
-                    // answers it again, and the page shows that answer.
-                    let replay = async {
-                        let (answer, id) =
-                            instruct(&app.kit, &room, Via::Replay, REPLAY.into()).await?;
-                        let _ = out
-                            .send(Outbound::Message {
-                                who: Who::Agent,
-                                text: answer,
-                                image: None,
-                            })
-                            .await;
-                        Ok(((), id))
-                    };
-                    outcome = placed(&app.kit, &app.backend, &room, replay).await;
-                }
-                let frame = match outcome {
-                    Ok(((), served, moved)) => turn_frame(&room, Via::Chat, &served, moved, start),
-                    Err(error) => {
-                        eprintln!("{} · chat turn failed: {error:#}", crate::tag(Some(&room)));
-                        problem(Problem::TurnFailed, "the turn failed")
-                    }
-                };
-                let _ = out.send(frame).await;
-            });
-            Ok(None)
-        }
+    text: String,
+    image: Option<String>,
+) -> Result<EventContent> {
+    let text = text.trim().to_owned();
+    ensure!(
+        text.len() <= 4000,
+        Refusal(Problem::TooLong, "message too long")
+    );
+    let Some(data) = image else {
+        ensure!(!text.is_empty(), Refusal(Problem::Empty, "empty message"));
+        return Ok(TextContent::new(&text).into());
+    };
+    ensure!(
+        data.len() <= media::MAX_BYTES / 3 * 4 + 4,
+        Refusal(Problem::TooHeavy, "image too large")
+    );
+    let bytes = STANDARD.decode(data)?;
+    let mime = media::sniff(&bytes).ok_or(Refusal(
+        Problem::ImageType,
+        "send a PNG, JPEG, WebP or GIF image",
+    ))?;
+    let mut image = media.put(room, &bytes, mime).await?;
+    image.caption = Some(text).filter(|t| !t.is_empty());
+    Ok(EventContent::Media(image))
+}
+
+/// How the pod's log names a chat message.
+fn said(content: &EventContent) -> String {
+    match content {
+        EventContent::Media(image) => format!("photo ({})", image.mime_type),
+        EventContent::Text(text) => format!("\"{}\"", crate::clip(&text.body, 80)),
+        _ => "message".into(),
     }
+}
+
+/// A chat turn, on the worker holding the room. When that worker dies, the
+/// user's message is in the room already: the agent answers it again, and
+/// the page shows that answer.
+async fn chat_turn(app: App, room: RoomId, out: mpsc::Sender<Outbound>, content: EventContent) {
+    let start = Instant::now();
+    let first = placed(
+        &app.kit,
+        &app.backend,
+        &room,
+        turn(&app.kit, &room, content),
+    );
+    let replay = async {
+        let (text, id) = instruct(&app.kit, &room, Via::Replay, REPLAY.into()).await?;
+        let _ = out
+            .send(Outbound::Message {
+                who: Who::Agent,
+                text,
+                image: None,
+            })
+            .await;
+        Ok(((), id))
+    };
+    let again = placed(&app.kit, &app.backend, &room, replay);
+    let outcome = replayed(&room, Via::Chat, Some(&out), first, again).await;
+    let _ = out.send(ended(&room, Via::Chat, start, &outcome)).await;
 }
 
 /// A frame the gateway refuses. The browser words the problem from its code,
@@ -821,25 +948,6 @@ fn problem(code: Problem, message: &str) -> Outbound {
         code,
         message: message.to_owned(),
     }
-}
-
-/// One chat message, answered on the worker Redis places the room on.
-async fn turn(kit: &RoomKit, room: &RoomId, content: EventContent) -> Result<((), EventId)> {
-    let result = kit
-        .process_inbound(
-            InboundMessage::new("chat".parse()?, "guest", content),
-            ProcessInboundOptions {
-                room_id: Some(room.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    settled(result.blocked, result.error.as_ref())?;
-    let id = result
-        .event
-        .ok_or_else(|| anyhow!("message not decided"))?
-        .id;
-    Ok(((), id))
 }
 
 /// The worker running a turn died: it never took the turn, or its heartbeat
@@ -865,9 +973,6 @@ fn settled(blocked: bool, error: Option<&roomkit::model::ErrorRecord>) -> Result
         None => Ok(()),
     }
 }
-
-/// What the agent hears when a crash cost it a chat turn.
-const REPLAY: &str = "The worker that was answering the user's last message crashed before it finished. Answer that message now.";
 
 /// Tell the browser, and the pod's log, that a turn is replayed elsewhere.
 fn lost(room: &RoomId, via: Via, error: &anyhow::Error) -> Outbound {

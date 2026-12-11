@@ -33,6 +33,15 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// Whether a worker is up and takes the agent's turns.
+fn takes_turns(worker: &roomkit::turns::ExecutorInfo) -> bool {
+    worker.online
+        && worker
+            .hosts
+            .as_ref()
+            .is_some_and(|hosts| hosts.contains("assistant"))
+}
+
 async fn shutdown() {
     let mut term = signal(SignalKind::terminate()).expect("listen for SIGTERM");
     tokio::select! {
