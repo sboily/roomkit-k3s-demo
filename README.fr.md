@@ -77,12 +77,13 @@ Avec au moins deux workers, garde un onglet ouvert et `./demo logs` en marche, l
 
 ```sh
 ./demo chaos --violent          # fait tomber chaque worker dès qu’il commence un tour, jusqu’à Ctrl-C
+./demo chaos --violent --every 10   # la même chose, plus un worker toutes les 10 s
 ./demo chaos                    # fait tomber les workers l’un après l’autre, toutes les 10 s
 ./demo chaos --every 5
 ./demo chaos <suffixe du pod>   # fait tomber ce pod une fois, par exemple ./demo chaos k586d
 ```
 
-`chaos` tue le processus par SIGKILL, comme une panique ou l’OOM killer : pas d’arrêt gracieux. En mode violent, le worker qui prend ta question tombe une demi-seconde après le début du tour. Le tour rejoué est épargné : chaque question tombe une fois puis reçoit sa réponse, et la question suivante fait tomber le worker suivant. Les boucles ne touchent jamais au dernier worker prêt, et remplacent chaque pod qu’elles font tomber par un nouveau : un conteneur tué encore et encore, Kubernetes attend de plus en plus longtemps avant de le relancer (CrashLoopBackOff). Un crash isolé laisse Kubernetes redémarrer le conteneur sous le même nom de pod. Sur k3d, le processus est tué sur le nœud ; sur un autre cluster, `chaos` force la suppression du pod. Après 10 s sans heartbeat (le `heartbeat_timeout` par défaut de roomkit), roomkit déclare le worker perdu. La passerelle rejoue alors le tour sur un worker vivant : le message de l’utilisateur est déjà dans la room, elle demande donc à l’agent d’y répondre à nouveau, et la page signale la reprise. Un tour envoyé à un worker mort au repos est traité de la même façon. La passerelle possède la room et joint les 50 derniers événements à chaque requête de tour : l’agent garde le fil.
+`chaos` tue le processus par SIGKILL, comme une panique ou l’OOM killer : pas d’arrêt gracieux. En mode violent, le worker qui prend ta question tombe une demi-seconde après le début du tour. Le tour rejoué est épargné : chaque question tombe une fois puis reçoit sa réponse, et la question suivante fait tomber le worker suivant. Les boucles ne touchent jamais au dernier worker prêt, et remplacent chaque pod qu’elles font tomber par un nouveau : un conteneur tué encore et encore, Kubernetes attend de plus en plus longtemps avant de le relancer (CrashLoopBackOff). Un crash isolé laisse Kubernetes redémarrer le conteneur sous le même nom de pod. Sur k3d, le processus est tué sur le nœud ; sur un autre cluster, `chaos` force la suppression du pod. Après 3 s sans heartbeat, roomkit déclare le worker perdu : la démo règle `LOST_AFTER_S=3`, là où le `heartbeat_timeout` par défaut de roomkit est de 10 s. La passerelle rejoue alors le tour sur un worker vivant : le message de l’utilisateur est déjà dans la room, elle demande donc à l’agent d’y répondre à nouveau, et la page signale la reprise. Un tour envoyé à un worker mort au repos est traité de la même façon. La passerelle possède la room et joint les 50 derniers événements à chaque requête de tour : l’agent garde le fil.
 
 À l’arrêt gracieux (`./demo kube delete pod`, mise à l’échelle vers le bas, rolling update), le worker termine ses tours en cours avant de quitter le registre : rien à rejouer. Une passerelle, elle, garde ses rooms et ses appels en mémoire : la faire tomber termine ses conversations.
 
@@ -136,7 +137,7 @@ Mesures du 11 décembre 2026 sur le portable de validation (k3s ARM64, VM Docker
 | 40 rooms mixtes, 3 workers | 80 tours sur 80 en 15,9 s. Tours répartis en **24, 28 et 28**, texte et voix confondus. p95 chat 45 ms, p95 voix 550 ms. |
 | 5 000 rooms texte, HPA | 30 000 tours sur 30 000 en 48 s, soit 621 tours par seconde, p95 55 ms. Le HPA est passé de 1 à 4 puis 8 workers en 30 s. |
 | Suppression gracieuse d’un worker | Les 6 tours suivants de la room servis par un autre worker, sans erreur. |
-| SIGKILL d’un worker en plein tour, mode OpenAI | Le tour rejoué sur un worker vivant ; la réponse est arrivée 14,0 s après la question, sans erreur. Le conteneur était de retour en 2,0 s. |
+| SIGKILL d’un worker en plein tour, mode OpenAI | `./demo chaos --violent`, worker perdu au bout de 3 s : le tour rejoué sur un worker vivant, la réponse arrivée 7,8 s après la question, sans erreur. |
 
 Le profil mixte montre le placement des conversations, pas un gain de capacité : avec un modèle simulé, un worker suffit. Le test soutenu exerce l’autoscaler.
 

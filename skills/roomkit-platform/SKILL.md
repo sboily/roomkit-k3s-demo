@@ -32,7 +32,7 @@ A room's first turn goes to the online workers in turn. Its next turns stay on t
 ## Failures
 
 - Graceful stop (scale down, rolling update, drain): the worker finishes its turns and leaves the registry; no turn is lost.
-- Crash (SIGKILL, OOM, lost node): after 10 s without a heartbeat, roomkit declares the worker lost and the gateway replays the turn on a live worker. The user's message is already in the room, so the agent simply answers it again. `./demo chaos` crashes workers on purpose to show it.
+- Crash (SIGKILL, OOM, lost node): after 3 s without a heartbeat (the demo sets `LOST_AFTER_S=3`; roomkit's default is 10 s), roomkit declares the worker lost and the gateway replays the turn on a live worker. The user's message is already in the room, so the agent simply answers it again. `./demo chaos` crashes workers on purpose to show it.
 - A gateway crash is different: the gateway holds its rooms and voice calls in memory, so its conversations end.
 - The gateway is the only stateful component: restarting it drops its calls.
 

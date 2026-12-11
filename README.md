@@ -77,12 +77,13 @@ With at least two workers, keep a tab open and `./demo logs` running, start the 
 
 ```sh
 ./demo chaos --violent          # crash each worker the moment it starts a turn, until Ctrl-C
+./demo chaos --violent --every 10   # that, plus one worker every 10 s
 ./demo chaos                    # crash the workers one after the other, every 10 s
 ./demo chaos --every 5
 ./demo chaos <pod suffix>       # crash this pod once, e.g. ./demo chaos k586d
 ```
 
-`chaos` kills the process with SIGKILL, the way a panic or the OOM killer ends it: no graceful shutdown. In violent mode, the worker that takes your question crashes half a second into the turn. The replayed turn is spared, so each question crashes once and is then answered, and the next question crashes the next worker. The loops never touch the last ready worker, and have a new pod replace each one they crash: a container killed again and again makes Kubernetes wait longer and longer before restarting it (CrashLoopBackOff). A single crash lets Kubernetes restart the container under the same pod name. On k3d the kill happens on the node; on another cluster, `chaos` force-deletes the pod. After 10 s without a heartbeat (roomkit's default `heartbeat_timeout`), roomkit declares the worker lost. The gateway then replays the turn on a live worker: the user's message is already in the room, so it asks the agent to answer it again, and the page notes the replay. A turn sent to a worker that died at rest gets the same treatment. The gateway owns the room and attaches the last 50 events to every turn request, so the agent keeps the thread.
+`chaos` kills the process with SIGKILL, the way a panic or the OOM killer ends it: no graceful shutdown. In violent mode, the worker that takes your question crashes half a second into the turn. The replayed turn is spared, so each question crashes once and is then answered, and the next question crashes the next worker. The loops never touch the last ready worker, and have a new pod replace each one they crash: a container killed again and again makes Kubernetes wait longer and longer before restarting it (CrashLoopBackOff). A single crash lets Kubernetes restart the container under the same pod name. On k3d the kill happens on the node; on another cluster, `chaos` force-deletes the pod. After 3 s without a heartbeat, roomkit declares the worker lost: the demo sets `LOST_AFTER_S=3`, where roomkit's default `heartbeat_timeout` is 10 s. The gateway then replays the turn on a live worker: the user's message is already in the room, so it asks the agent to answer it again, and the page notes the replay. A turn sent to a worker that died at rest gets the same treatment. The gateway owns the room and attaches the last 50 events to every turn request, so the agent keeps the thread.
 
 On a graceful shutdown (`./demo kube delete pod`, scale down, rolling update), the worker finishes its running turns before leaving the registry, and nothing needs replaying. A gateway is different: it holds its rooms and voice calls in memory, so crashing one ends its conversations.
 
@@ -136,7 +137,7 @@ Measured on December 11, 2026 on the validation laptop (k3s on ARM64, a 4 vCPU D
 | 40 mixed rooms, 3 workers | 80 of 80 turns in 15.9 s, split **24, 28 and 28** across workers, text and voice together. Chat p95 45 ms, voice p95 550 ms. |
 | 5,000 text rooms, HPA | 30,000 of 30,000 turns in 48 s, 621 turns per second, p95 55 ms. The HPA went from 1 to 4 then 8 workers in 30 s. |
 | Graceful deletion of a worker | The room's next 6 turns served by another worker, with no error. |
-| SIGKILL of a worker mid-turn, OpenAI mode | The turn was replayed on a live worker; the answer arrived 14.0 s after the question, with no error. The container was back in 2.0 s. |
+| SIGKILL of a worker mid-turn, OpenAI mode | `./demo chaos --violent`, worker lost after 3 s: the turn was replayed on a live worker, and the answer arrived 7.8 s after the question, with no error. |
 
 The mixed profile shows how conversations are placed, not a capacity gain: with a simulated model, one worker is enough. The sustained run exercises the autoscaler.
 

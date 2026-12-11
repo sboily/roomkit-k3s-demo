@@ -17,7 +17,7 @@ A k3s ARM64 cluster on a laptop, a Docker VM with 4 vCPUs, two gateways. Load te
 ## Failures
 
 - Graceful deletion of a worker: the next 6 turns are served by another worker, without error.
-- SIGKILL of a worker mid-turn (OpenAI mode): the turn is replayed on a live worker; the answer arrives 14.0 s after the question, with no error. The container is back in 2.0 s; a second crash within a minute waits for Kubernetes' back-off (13 s).
+- SIGKILL of a worker mid-turn (OpenAI mode, `./demo chaos --violent`, `LOST_AFTER_S=3`): the worker is declared lost 5.0 s after the question, the turn is replayed on a live worker, and the answer arrives at 7.8 s, with no error. With roomkit's default 10 s timeout it took 14.0 s. A pod restarted in place is back in 2.0 s; a second crash within a minute waits for Kubernetes' back-off (13 s).
 
 ## With OpenAI
 

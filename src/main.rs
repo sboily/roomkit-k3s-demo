@@ -40,6 +40,22 @@ async fn shutdown() {
     }
 }
 
+/// How fast a dead worker is noticed. roomkit takes a worker for lost after
+/// 10 s of silence by default; `LOST_AFTER_S` shortens it, with a beat three
+/// times as often, so a crash on stage is replayed within seconds. roomkit
+/// counts the silence in beats of the side that listens, so a slow gateway
+/// never mistakes its own stall for a dead worker.
+fn timeouts() -> Result<roomkit::turns::TurnTimeouts> {
+    let mut timeouts = roomkit::turns::TurnTimeouts::default();
+    if let Ok(seconds) = env::var("LOST_AFTER_S") {
+        let lost = std::time::Duration::from_secs_f64(seconds.parse()?);
+        timeouts.accept = lost;
+        timeouts.heartbeat_timeout = lost;
+        timeouts.heartbeat_interval = lost / 3;
+    }
+    Ok(timeouts)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("fixture") {
@@ -49,6 +65,7 @@ async fn main() -> Result<()> {
         Some(&env::var("REDIS_URL")?),
         RedisTurnBackendOptions {
             key_prefix: "roomkit:cncf".into(),
+            timeouts: timeouts()?,
             ..Default::default()
         },
     )?;

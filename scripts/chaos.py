@@ -10,6 +10,7 @@ on a live worker.
     uv run scripts/chaos.py              crash the workers one after the other, every 10 s
     uv run scripts/chaos.py --every 5    the same, every 5 s
     uv run scripts/chaos.py --violent    crash every worker the moment it starts a turn
+    uv run scripts/chaos.py --violent --every 10    both at once
     uv run scripts/chaos.py k586d        crash this pod once, worker or gateway
 
 The loops never touch the last ready worker, and replace each pod they crash
@@ -166,7 +167,7 @@ def once(wanted: str) -> int:
     pod, started = matches[0], time.monotonic()
     how = crash(pod)
     effect = {
-        "worker": "a turn it was running is replayed on a live worker after roomkit's 10 s heartbeat timeout",
+        "worker": "a turn it was running is replayed on a live worker once roomkit declares it lost (LOST_AFTER_S)",
         "gateway": "its rooms and calls end; the browser must reload",
     }[pod["app"]]
     say(f"{short(pod['name'])} crashed ({how}) · {effect}")
@@ -174,19 +175,31 @@ def once(wanted: str) -> int:
     return 0
 
 
+# The pods a loop has decided to crash: the two loops of `--violent --every`
+# share it, so that together they never crash the last ready worker.
+doomed: set[str] = set()
+
+
+def claim(name: str, ready: list[dict]) -> bool:
+    """Whether `name` may crash: another ready worker must stay up."""
+    with lock:
+        if name in doomed or not any(p["name"] not in (name, *doomed) for p in ready):
+            return False
+        doomed.add(name)
+        return True
+
+
 def in_turn(every: float) -> None:
     """Crash the ready workers one after the other, in name order."""
     say(f"the workers crash one after the other, every {every:g} s. Ctrl-C to stop.")
     last = ""
     while True:
-        ready = workers()
-        if len(ready) < 2:
-            say(
-                "waiting: fewer than two ready workers, and the last one is never crashed"
-            )
+        ready = [p for p in workers() if p["name"] not in doomed]
+        # The next name after the last one crashed, wrapping around.
+        pod = next((p for p in ready if p["name"] > last), ready[0] if ready else None)
+        if pod is None or not claim(pod["name"], ready):
+            say("waiting: the last ready worker is never crashed")
         else:
-            # The next name after the last one crashed, wrapping around.
-            pod = next((p for p in ready if p["name"] > last), ready[0])
             last = pod["name"]
             say(f"{short(pod['name'])} crashed ({crash(pod, replace=True)})")
         time.sleep(every)
@@ -200,7 +213,6 @@ def violent(delay: float) -> None:
     )
     starts: queue.Queue[tuple[str, str]] = queue.Queue()
     followed: set[str] = set()
-    doomed: set[str] = set()
 
     def follow(name: str) -> None:
         stream = subprocess.Popen(
@@ -218,15 +230,9 @@ def violent(delay: float) -> None:
         time.sleep(delay)
         ready = workers()
         pod = next((p for p in ready if p["name"] == name), None)
-        with lock:
-            if pod is None or name in doomed:
-                return
-            spared = not [
-                p for p in ready if p["name"] != name and p["name"] not in doomed
-            ]
-            if not spared:
-                doomed.add(name)
-        if spared:
+        if pod is None or name in doomed:
+            return
+        if not claim(name, ready):
             say(f"{short(name)} spared: it is the last ready worker")
             return
         say(
@@ -253,7 +259,7 @@ def main() -> int:
     )
     parser.add_argument("pod", nargs="?", help="a pod name or its suffix, crashed once")
     parser.add_argument(
-        "--every", type=float, default=10, help="seconds between two crashes"
+        "--every", type=float, help="seconds between two crashes, 10 unless --violent"
     )
     parser.add_argument(
         "--violent", action="store_true", help="crash each worker as it starts a turn"
@@ -269,8 +275,12 @@ def main() -> int:
         if options.pod:
             return once(options.pod)
         if options.violent:
+            if options.every:
+                threading.Thread(
+                    target=in_turn, args=(options.every,), daemon=True
+                ).start()
             violent(options.delay)
-        in_turn(options.every)
+        in_turn(options.every or 10)
     except KeyboardInterrupt:
         return 0
     except subprocess.CalledProcessError as error:
