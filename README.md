@@ -1,8 +1,8 @@
-# Un agent voix et texte sur Kubernetes avec RoomKit
+# Un agent voix et texte sur Kubernetes avec roomkit
 
 Ouvre une conversation dans le navigateur et demande « Sur quel pod tournes-tu ? ». Le modèle appelle l’outil `locate_agent`, qui renvoie le nom du pod où il s’exécute. Pose la question au micro dans le même onglet. Les deux tours partagent la room, son historique et le pool d’exécuteurs Rust.
 
-[Ouvrir les diapositives HTML](presentation/index.html). Depuis un clone, ouvre ce fichier dans ton navigateur. Les flèches changent de diapositive, **S** affiche le sommaire, **N** les notes et **F** le plein écran. La présentation fonctionne hors ligne. Le lien vers la démo utilise le cluster local.
+[Votre agentique cloud native · diapositives HTML](presentation/index.html). Depuis un clone, ouvre ce fichier dans ton navigateur. Les flèches changent de diapositive, **S** affiche le sommaire, **N** les notes et **F** le plein écran. La présentation fonctionne hors ligne. Le lien vers la démo utilise le cluster local.
 
 ## Démarrage sur un portable
 
@@ -14,7 +14,7 @@ Il faut Docker avec Buildx, kubectl, OpenSSL et curl. Si k3d est absent, le lanc
 
 Ouvre **http://127.0.0.1:8080**. Le script crée un cluster k3s nommé `roomkit-demo`, construit l’image pour l’architecture de la machine et l’importe dans le cluster. Le premier lancement télécharge les images et compile les dépendances Rust. Les suivantes réutilisent le cache Docker. Le kubeconfig du cluster de démo se trouve dans `.kubeconfig`, ignoré par Git. Les ports 8080 et 3478 doivent être disponibles en local.
 
-Le mode initial **fixture** permet de répéter sans clé et sans facture. Le navigateur, les codecs, les pods, Redis, le moteur RoomKit et la boucle d’appel d’outil tournent réellement. Un service local simule les réponses HTTP d’OpenAI. Il vérifie la présence de son dans le WAV reçu, renvoie une question fixe pour le tour vocal et produit une tonalité à 880 Hz en réponse.
+Le mode initial **fixture** permet de répéter sans clé et sans facture. Le navigateur, les codecs, les pods, Redis, le moteur roomkit et la boucle d’appel d’outil tournent réellement. Un service local simule les réponses HTTP d’OpenAI. Il vérifie la présence de son dans le WAV reçu, renvoie une question fixe pour le tour vocal et produit une tonalité à 880 Hz en réponse.
 
 ## Conversation avec OpenAI
 
@@ -32,7 +32,7 @@ Dans le navigateur, clique sur **Connecter le micro**, puis **Parler**. Clique s
 
 ```mermaid
 flowchart LR
-    B[Navigateur] -->|WebSocket · texte et signalisation| G[Passerelles RoomKit]
+    B[Navigateur] -->|WebSocket · texte et signalisation| G[Passerelles roomkit]
     B -->|WebRTC · relais TURN sur TCP| T[coturn]
     T <-->|SRTP / Opus · réseau des pods| G
     G <-->|tours et résultats| R[(Redis)]
@@ -43,7 +43,7 @@ flowchart LR
 
 Une connexion WebSocket crée une room dans la mémoire de sa passerelle. L’offre et la réponse SDP passent sur cette même connexion. WebRTC transporte le son sur une piste Opus bidirectionnelle. Le relais TURN rejoint les adresses privées des pods. En k3d, deux ports TCP publiés sur le loopback donnent accès aux Services Kubernetes.
 
-RoomKit conserve le placement d’un agent dans sa room tant que son exécuteur est disponible. Après avoir ajouté des **workers**, ouvre de nouvelles rooms pour voir leur répartition. Ajouter des **passerelles** augmente le nombre de pods pouvant recevoir de nouvelles connexions et sessions média. Une conversation active reste sur sa passerelle. Fermer l’onglet libère la room. Redémarrer une passerelle coupe ses appels et perd leur historique en mémoire.
+roomkit conserve le placement d’un agent dans sa room tant que son exécuteur est disponible. Après avoir ajouté des **workers**, ouvre de nouvelles rooms pour voir leur répartition. Ajouter des **passerelles** augmente le nombre de pods pouvant recevoir de nouvelles connexions et sessions média. Une conversation active reste sur sa passerelle. Fermer l’onglet libère la room. Redémarrer une passerelle coupe ses appels et perd leur historique en mémoire.
 
 ## Démonstration de charge
 
