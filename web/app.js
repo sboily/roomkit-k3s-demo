@@ -4,6 +4,8 @@ const socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://
 const names = {you: "You", "you-voice": "You · voice", text: "Agent", voice: "Agent · voice"};
 const log = el("events"), scroller = el("scroller");
 let ready = false, busy = false, picked = null, peer = null, stream = null, live = false, route = "";
+// The call being dialed, and the gateway's number for the call under way.
+let dialing = false, callNumber = null;
 // Room events arrive through a hook and may follow the end of their turn: keep the turn's note after the reply.
 let pendingTurn = null, turnTimer = 0;
 const send = frame => socket.send(JSON.stringify(frame));
@@ -41,7 +43,7 @@ function controls() {
   el("send").disabled = !ready || busy;
   el("send").hidden = !drafted;
   for (const idea of el("ideas").querySelectorAll("button")) idea.disabled = !ready || busy;
-  el("call").disabled = !ready;
+  el("call").disabled = !ready || dialing;
   el("call").hidden = drafted && !peer;
   el("call").classList.toggle("on", Boolean(peer));
   el("call").setAttribute("aria-label", peer ? "Hang up" : "Talk");
@@ -109,40 +111,81 @@ function kind(who) {
   return who === "voice" ? "voice" : "agent";
 }
 
-// While someone speaks, their words appear in the log as a live bubble.
-// Each partial transcript carries only the new words, so they are added
-// at the end. The final transcript, whole, settles in that bubble, so the
-// words stay above the tools and the answer they caused.
-const liveOf = who => log.querySelector(`li.live[data-who="${who}"]`);
-function speaking(who, words) {
-  let item = liveOf(who);
-  if (!item) {
-    item = add(kind(who) + " live", names[who], "");
-    item.dataset.who = who;
-  }
-  item.querySelector(".text").append(words);
-  follow();
-}
+// Spoken words come over the call's data channel, in the order GPT-Live
+// hears and says them. A partial transcript carries the new words; a
+// speaker's final transcript, sent once they paused, closes their bubble.
+// Three rules keep the log in the order people spoke:
+// - the user's words reach the page about 1.3 s after they are said, so a
+//   user bubble opening just after the agent's goes above it;
+// - when the agent goes on after the user cut in, its words open a new
+//   bubble under the user's;
+// - a closed bubble joins the one above it when the same speaker said both
+//   and nothing came between.
+const LAG = 1500;
+const voices = {user: null, assistant: null};
+let lastUser = null, lastAgent = null;
+// Whether `later` stands below `item` in the log.
+const below = (later, item) => Boolean(item && later?.isConnected && item.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
 
-// GPT-Live can split one sentence into several transcripts: a fragment
-// joins the bubble before it when the same speaker said it and nothing came between.
-function joins(item, msg) {
-  if (msg.image || !msg.text || item?.dataset.who !== msg.who || item.classList.contains("live") || item.querySelector("img")) return false;
-  item.querySelector(".text").append((/^[,.!?…]/.test(msg.text) ? "" : " ") + msg.text);
-  return true;
-}
-function settle(msg) {
-  const item = liveOf(msg.who);
-  if (!item) {
-    if (!joins(log.lastElementChild, msg)) return false;
-  } else if (joins(item.previousElementSibling, msg)) {
-    item.remove();
+function open(role) {
+  const who = role === "user" ? "you-voice" : "voice";
+  const item = add(kind(who) + " live", names[who], "");
+  item.dataset.who = who;
+  item.opened = Date.now();
+  if (role === "user") {
+    if (lastAgent?.isConnected && !below(lastUser, lastAgent) && item.opened - lastAgent.opened < LAG) log.insertBefore(item, lastAgent);
+    lastUser = item;
   } else {
-    item.classList.remove("live");
-    item.querySelector(".text").textContent = msg.text;
+    lastAgent = item;
   }
+  return item;
+}
+function seal(item) {
+  item.classList.remove("live");
+  item.joined = false;
+  const text = item.querySelector(".text").textContent.trim();
+  const previous = item.previousElementSibling;
+  if (!text) {
+    item.remove();
+    return;
+  }
+  item.querySelector(".text").textContent = text;
+  if (previous?.dataset.who === item.dataset.who && !previous.classList.contains("live") && !previous.querySelector("img")) {
+    previous.querySelector(".text").append((/^[,.!?…]/.test(text) ? "" : " ") + text);
+    item.remove();
+    if (lastUser === item) lastUser = previous;
+    if (lastAgent === item) lastAgent = previous;
+  }
+}
+function heard(role, words) {
+  let item = voices[role], cut = false;
+  if (item && role === "assistant" && below(lastUser, item)) {
+    seal(item);
+    item = null;
+    cut = true;
+  }
+  if (!item) {
+    item = voices[role] = open(role);
+    // Still the same answer for GPT-Live: its final transcript covers both bubbles.
+    if (cut) item.joined = true;
+  }
+  const body = item.querySelector(".text");
+  body.append(body.textContent ? words : words.trimStart());
   follow();
-  return true;
+}
+function done(role, text) {
+  let item = voices[role];
+  voices[role] = null;
+  text = text.trim();
+  if (!item) {
+    if (!text) return;
+    item = open(role);
+    item.querySelector(".text").textContent = text;
+  } else if (text && !item.joined) {
+    item.querySelector(".text").textContent = text;
+  }
+  seal(item);
+  follow();
 }
 
 function flushTurn() {
@@ -178,9 +221,8 @@ socket.onmessage = async ({data}) => {
       route = msg.mode + " · gateway " + msg.gateway + " · room " + msg.room.slice(0, 8);
       el("route").textContent = route;
     } else if (msg.type === "message") {
-      const voiced = msg.who === "you-voice" || msg.who === "voice";
       if (msg.who === "text" && !msg.image) rest();
-      if (!(voiced && settle(msg))) add(kind(msg.who), names[msg.who] ?? msg.who, msg.text, msg.image).dataset.who = msg.who;
+      add(kind(msg.who), names[msg.who] ?? msg.who, msg.text, msg.image).dataset.who = msg.who;
       if (msg.who === "text" && !msg.image) flushTurn();
     } else if (msg.type === "working") {
       work(msg.via);
@@ -203,11 +245,16 @@ socket.onmessage = async ({data}) => {
     } else if (msg.type === "pool") {
       pool(msg);
     } else if (msg.type === "answer") {
-      await peer?.setRemoteDescription({type: "answer", sdp: msg.sdp});
-    } else if (msg.type === "voice") {
+      // A call hung up while it was ringing takes no answer.
+      if (peer) {
+        callNumber = msg.call;
+        await peer.setRemoteDescription({type: "answer", sdp: msg.sdp});
+      }
+    } else if (msg.type === "voice" && msg.call === callNumber) {
+      // The last frames of a call already hung up are not this call's.
       live = msg.state === "live";
       if (live) status("Call in progress: talk freely. Try “switch pod”.");
-      else { hangup(); status("Call ended."); }
+      else { send({type: "hangup"}); hangup(); status("Call ended."); controls(); }
     } else if (msg.type === "error") {
       rest();
       busy = false;
@@ -283,15 +330,20 @@ document.addEventListener("drop", event => {
 
 // The realtime channel sends partial transcripts on the WebRTC data channel.
 function caption(message) {
-  if (message.type !== "transcription" || message.is_final || !message.text) return;
-  speaking(message.role === "user" ? "you-voice" : "voice", message.text);
+  if (message.type !== "transcription" || !(message.role in voices)) return;
+  if (message.is_final) done(message.role, message.text || "");
+  else if (message.text) heard(message.role, message.text);
 }
 
 function hangup() {
   stream?.getTracks().forEach(track => track.stop());
   if (peer) { peer.onconnectionstatechange = null; peer.close(); }
-  peer = null; stream = null; live = false;
-  for (const item of log.querySelectorAll("li.live")) item.remove();
+  peer = null; stream = null; live = false; callNumber = null;
+  // What was said before the hang-up stays.
+  for (const role in voices) {
+    if (voices[role]) seal(voices[role]);
+    voices[role] = null;
+  }
 }
 
 async function gathered(connection) {
@@ -305,8 +357,12 @@ async function gathered(connection) {
 }
 
 el("call").onclick = async () => {
+  // A second click while the microphone prompt is open would dial twice.
+  if (dialing) return;
   if (peer) { send({type: "hangup"}); hangup(); status("Call ended."); controls(); return; }
+  dialing = true;
   status("Connecting the microphone…");
+  controls();
   try {
     const config = await (await fetch("/config")).json();
     stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
@@ -318,7 +374,7 @@ el("call").onclick = async () => {
     };
     peer.createDataChannel("text").onmessage = ({data}) => { try { caption(JSON.parse(data)); } catch {} };
     peer.onconnectionstatechange = () => {
-      if (peer?.connectionState === "failed") { hangup(); status("ICE failed. Check the TURN relay, then reload the page."); controls(); }
+      if (peer?.connectionState === "failed") { send({type: "hangup"}); hangup(); status("ICE failed. Check the TURN relay, then reload the page."); controls(); }
     };
     peer.addTrack(stream.getAudioTracks()[0], stream);
     await peer.setLocalDescription(await peer.createOffer());
@@ -326,6 +382,7 @@ el("call").onclick = async () => {
     send({type: "offer", sdp: peer.localDescription.sdp});
     status("Opening the voice session…");
   } catch (error) { hangup(); status(error.message); }
+  dialing = false;
   controls();
 };
 window.addEventListener("pagehide", () => { socket.close(); hangup(); });

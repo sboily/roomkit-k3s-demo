@@ -15,6 +15,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::FutureExt;
 use roomkit::{
     AgentIdentity, AttachChannelOptions, ChannelDeclaration, ChannelError, ConversationStore,
     HookOptions, HookTrigger, ProcessInboundOptions, RoomKit, RoomKitOptions, TransportChannel,
@@ -24,7 +25,6 @@ use roomkit::{
     },
     store::ListEventsOptions,
     turns::{TurnBackendHandle, TurnRegistry},
-    voice::VoiceSession,
 };
 use roomkit_providers_openai::live::{LiveDelegationPolicy, OpenAILiveProvider, OpenAiLiveConfig};
 use roomkit_providers_redis::RedisTurnBackend;
@@ -56,7 +56,17 @@ Name a pod only by the part after its last hyphen, such as p9rtm.";
 /// reads, and their voice session while a call is live.
 struct Visitor {
     out: mpsc::Sender<Value>,
-    call: Option<Arc<VoiceSession>>,
+}
+
+/// A visitor's voice line: the WebRTC peer of the current call, the calls'
+/// count, which numbers each call's frames so that the page can tell the
+/// last frames of a call it hung up, and the tasks running the calls'
+/// GPT-Live sessions.
+#[derive(Default)]
+struct Line {
+    peer: Option<Arc<WebRtcConnection>>,
+    calls: u64,
+    sessions: JoinSet<()>,
 }
 type Visitors = Arc<Mutex<HashMap<String, Visitor>>>;
 
@@ -306,23 +316,38 @@ async fn instruct(
         .event
         .ok_or_else(|| anyhow!("instruction not decided"))?
         .id;
-    let recent = ListEventsOptions {
-        limit: 20,
-        newest_first: true,
-        ..Default::default()
-    };
-    let events = kit.store().list_events(room, recent).await?;
-    let answer = events
+    // The turn's answers, else the room's latest events, oldest first.
+    let mut events = result.response_events;
+    if !events.iter().any(|e| e.responds_to.as_ref() == Some(&id)) {
+        let recent = ListEventsOptions {
+            limit: 100,
+            newest_first: true,
+            ..Default::default()
+        };
+        events = kit.store().list_events(room, recent).await?;
+        events.reverse();
+    }
+    let answers: Vec<&RoomEvent> = events
         .iter()
-        .rev()
         .filter(|e| e.responds_to.as_ref() == Some(&id) && e.r#type == EventType::Message)
+        .collect();
+    let answer = answers
+        .iter()
         .filter_map(|e| match &e.content {
             EventContent::Text(text) => Some(text.body.trim()),
+            EventContent::Media(image) => image.caption.as_deref().map(str::trim),
             _ => None,
         })
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    if answer.is_empty()
+        && answers
+            .iter()
+            .any(|e| matches!(e.content, EventContent::Media(_)))
+    {
+        return Ok(("The picture is in the chat.".into(), id));
+    }
     ensure!(!answer.is_empty(), "the agent gave no answer");
     Ok((answer, id))
 }
@@ -331,7 +356,7 @@ async fn instruct(
 /// with the executor that ran it.
 async fn executor_of(kit: &RoomKit, room: &RoomId, id: &EventId) -> Result<Option<String>> {
     let recent = ListEventsOptions {
-        limit: 20,
+        limit: 100,
         newest_first: true,
         ..Default::default()
     };
@@ -370,24 +395,28 @@ async fn workers(kit: &RoomKit) -> Result<Vec<String>> {
 /// Run one turn and tell which worker served it: the executor stamped on
 /// its answer, else the room's holder before the turn when it is still
 /// online, else the one roomkit placed it on. A holder that changed during
-/// the turn (switch_pod) is where the room goes next.
+/// the turn (switch_pod) is where the room goes next. Only the turn itself
+/// can fail: once it answered, a worker that cannot be named is "unknown".
 async fn placed<T>(
     kit: &RoomKit,
     backend: &RedisTurnBackend,
     room: &RoomId,
     work: impl Future<Output = Result<(T, EventId)>>,
 ) -> Result<(T, String, Option<String>)> {
-    let before = holder(backend, room).await?;
+    let before = holder(backend, room).await.ok().flatten();
     let (value, id) = work.await?;
-    let after = holder(backend, room)
-        .await?
-        .ok_or_else(|| anyhow!("no executor for completed turn"))?;
-    let served = match (executor_of(kit, room, &id).await?, before) {
-        (Some(executor), _) => executor,
-        (None, Some(before)) if workers(kit).await?.contains(&before) => before,
-        _ => after.clone(),
+    let after = holder(backend, room).await.ok().flatten();
+    let served = match executor_of(kit, room, &id).await.ok().flatten() {
+        Some(executor) => executor,
+        None => {
+            let online = workers(kit).await.unwrap_or_default();
+            before
+                .filter(|before| online.contains(before))
+                .or_else(|| after.clone())
+                .unwrap_or_else(|| "unknown".into())
+        }
     };
-    let moved = (after != served).then_some(after);
+    let moved = after.filter(|after| *after != served);
     Ok((value, served, moved))
 }
 
@@ -414,8 +443,9 @@ fn lock(visitors: &Visitors) -> std::sync::MutexGuard<'_, HashMap<String, Visito
     visitors.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Every event the room broadcasts reaches the visitor's browser: what they
-/// wrote, what they said, and what the agents answered.
+/// The room's messages reach the visitor's browser: what they wrote and what
+/// the agent answered. Spoken words reach it over the call's data channel
+/// instead, in the order they were said.
 fn forward(visitors: &Visitors, event: &RoomEvent) {
     let Some(out) = lock(visitors)
         .get(event.room_id.as_str())
@@ -444,10 +474,6 @@ fn forward(visitors: &Visitors, event: &RoomEvent) {
     let who = match channel {
         "chat" => "you",
         "assistant" => "text",
-        "voice" if event.metadata.get("role").and_then(Value::as_str) == Some("user") => {
-            "you-voice"
-        }
-        "voice" => "voice",
         _ => return,
     };
     let (text, image) = match &event.content {
@@ -531,14 +557,8 @@ async fn send(socket: &mut WebSocket, frame: Value) -> Result<()> {
 async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
     let room = app.kit.create_room(Default::default()).await?.id;
     let (out, mut outbox) = mpsc::channel(256);
-    lock(&app.visitors).insert(
-        room.as_str().to_owned(),
-        Visitor {
-            out: out.clone(),
-            call: None,
-        },
-    );
-    let mut peer = None;
+    lock(&app.visitors).insert(room.as_str().to_owned(), Visitor { out: out.clone() });
+    let mut line = Line::default();
     let mut tasks = JoinSet::new();
     let outcome = async {
         for (id, options) in [
@@ -582,13 +602,17 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                     match frame? {
                         Message::Text(text) => {
                             let handled = match serde_json::from_str(&text) {
-                                Ok(frame) => handle(app, &room, &out, &mut peer, &mut tasks, frame).await,
+                                Ok(frame) => handle(app, &room, &out, &mut line, &mut tasks, frame).await,
                                 Err(error) => Err(error.into()),
                             };
-                            if let Err(error) = handled {
-                                eprintln!("Room {room}: {error}");
-                                let code = error.downcast_ref::<Refusal>().map_or("bad_frame", |r| r.0);
-                                send(socket, problem(code, &error.to_string())).await?;
+                            match handled {
+                                Ok(Some(reply)) => send(socket, reply).await?,
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!("Room {room}: {error}");
+                                    let code = error.downcast_ref::<Refusal>().map_or("bad_frame", |r| r.0);
+                                    send(socket, problem(code, &error.to_string())).await?;
+                                }
                             }
                         }
                         Message::Close(_) => break,
@@ -597,6 +621,10 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                 }
                 Some(frame) = outbox.recv() => send(socket, frame).await?,
                 _ = ticker.tick() => {
+                    // A call talks over WebRTC, not this socket: it keeps the room open.
+                    if line.peer.is_some() {
+                        seen = Instant::now();
+                    }
                     ensure!(seen.elapsed() < Duration::from_secs(600), "idle for ten minutes");
                     if let (Ok(pool), Ok(held)) = (workers(&app.kit).await, holder(&app.backend, &room).await) {
                         let frame = json!({"type":"pool","workers":pool,"holder":held});
@@ -611,19 +639,18 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    if let Some(peer) = peer {
+    if let Some(peer) = line.peer.take() {
         peer.close().await;
     }
-    // Let the voice task end its GPT-Live session, then drop pending turns.
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        while lock(&app.visitors)
-            .get(room.as_str())
-            .is_some_and(|v| v.call.is_some())
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    // Nothing reads the outbox now: the tasks' last frames go nowhere.
+    drop(outbox);
+    // Let each call end its GPT-Live session, a session still opening
+    // included, then drop pending turns.
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while line.sessions.join_next().await.is_some() {}
     })
     .await;
+    line.sessions.shutdown().await;
     tasks.shutdown().await;
     lock(&app.visitors).remove(room.as_str());
     // Detach while the binding exists so the workers release room state and Redis forgets placement.
@@ -638,17 +665,31 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
     outcome
 }
 
+/// Act on one frame from the browser. A reply goes straight to the socket:
+/// the loop calling this is the one that drains the outbox, so it never
+/// waits on it.
 async fn handle(
     app: &App,
     room: &RoomId,
     out: &mpsc::Sender<Value>,
-    peer: &mut Option<Arc<WebRtcConnection>>,
+    line: &mut Line,
     tasks: &mut JoinSet<()>,
     frame: Value,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     match frame["type"].as_str() {
         Some("offer") => {
-            ensure!(peer.is_none(), Refusal("one_call", "one call at a time"));
+            // A call that ended on its own left its peer closed: it is over.
+            if line
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.closed().now_or_never().is_some())
+            {
+                line.peer = None;
+            }
+            ensure!(
+                line.peer.is_none(),
+                Refusal("one_call", "one call at a time")
+            );
             let sdp = frame["sdp"]
                 .as_str()
                 .ok_or_else(|| anyhow!("missing SDP"))?;
@@ -659,17 +700,19 @@ async fn handle(
             let (connection, answer) = WebRtcConnection::answer(sdp.to_owned(), config)
                 .await
                 .map_err(anyhow::Error::from_boxed)?;
-            *peer = Some(connection.clone());
-            out.send(json!({"type":"answer","sdp":answer})).await?;
+            line.peer = Some(connection.clone());
+            line.calls += 1;
+            let number = line.calls;
             let (app, room, out) = (app.clone(), room.clone(), out.clone());
-            tasks.spawn(async move { call(app, room, out, connection).await });
-            Ok(())
+            line.sessions
+                .spawn(async move { call(app, room, out, connection, number).await });
+            Ok(Some(json!({"type":"answer","sdp":answer,"call":number})))
         }
         Some("hangup") => {
-            if let Some(peer) = peer.take() {
+            if let Some(peer) = line.peer.take() {
                 peer.close().await;
             }
-            Ok(())
+            Ok(None)
         }
         Some("chat") => {
             let text = frame["text"].as_str().unwrap_or_default().trim().to_owned();
@@ -733,7 +776,7 @@ async fn handle(
                 };
                 let _ = out.send(frame).await;
             });
-            Ok(())
+            Ok(None)
         }
         _ => bail!(Refusal("unknown", "unknown frame type")),
     }
@@ -812,35 +855,52 @@ fn lost(room: &RoomId, via: &str, error: &anyhow::Error) -> Value {
     json!({"type":"lost","via":via})
 }
 
-/// A GPT-Live session lives as long as the browser's WebRTC call.
-async fn call(app: App, room: RoomId, out: mpsc::Sender<Value>, peer: Arc<WebRtcConnection>) {
+/// A GPT-Live session lives as long as the browser's WebRTC call. Its frames
+/// carry the call's number. A session is always ended, even one the call
+/// outlived by a second while it opened.
+async fn call(
+    app: App,
+    room: RoomId,
+    out: mpsc::Sender<Value>,
+    peer: Arc<WebRtcConnection>,
+    number: u64,
+) {
+    let ended = json!({"type":"voice","state":"ended","call":number});
     let Ok(guest) = "guest".parse() else { return };
+    let start = app.voice.start_session(
+        room.clone(),
+        guest,
+        peer.clone(),
+        StartSessionOptions::default(),
+    );
+    tokio::pin!(start);
     let started = tokio::select! {
-        session = app.voice.start_session(room.clone(), guest, peer.clone(), StartSessionOptions::default()) => Some(session),
-        () = peer.closed() => None,
+        session = &mut start => session,
+        () = peer.closed() => {
+            if let Ok(Ok(session)) = tokio::time::timeout(Duration::from_secs(5), start).await {
+                app.voice.end_session(&session).await;
+            }
+            let _ = out.send(ended).await;
+            return;
+        }
     };
     match started {
-        Some(Ok(session)) => {
-            if let Some(visitor) = lock(&app.visitors).get_mut(room.as_str()) {
-                visitor.call = Some(session.clone());
-            }
+        Ok(session) => {
             println!("{} · voice call live", crate::tag(Some(&room)));
-            let _ = out.send(json!({"type":"voice","state":"live"})).await;
+            let _ = out
+                .send(json!({"type":"voice","state":"live","call":number}))
+                .await;
             peer.closed().await;
             app.voice.end_session(&session).await;
             println!("{} · voice call ended", crate::tag(Some(&room)));
-            if let Some(visitor) = lock(&app.visitors).get_mut(room.as_str()) {
-                visitor.call = None;
-            }
         }
-        Some(Err(error)) => {
+        Err(error) => {
             eprintln!("Room {room}: voice session failed: {error}");
             let _ = out
                 .send(problem("voice_failed", "the voice session did not start"))
                 .await;
             peer.close().await;
         }
-        None => {}
     }
-    let _ = out.send(json!({"type":"voice","state":"ended"})).await;
+    let _ = out.send(ended).await;
 }
