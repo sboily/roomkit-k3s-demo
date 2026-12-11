@@ -73,15 +73,16 @@ roomkit keeps an agent's placement in its room as long as its executor is availa
 
 ## Lose a worker
 
-With at least two workers, keep a tab open and `./demo logs` running. Note the highlighted pod in the page's header, ask a question, and while the turn runs, crash that pod:
+With at least two workers, keep a tab open and `./demo logs` running, start the chaos, then ask questions:
 
 ```sh
-./demo chaos <pod suffix>       # SIGKILL this pod once, e.g. ./demo chaos k586d
-./demo chaos                    # SIGKILL a random worker every 20 s, until Ctrl-C
-./demo chaos --every 10
+./demo chaos --violent          # crash each worker the moment it starts a turn, until Ctrl-C
+./demo chaos                    # crash the workers one after the other, every 10 s
+./demo chaos --every 5
+./demo chaos <pod suffix>       # crash this pod once, e.g. ./demo chaos k586d
 ```
 
-`chaos` kills the process with SIGKILL, the way a panic or the OOM killer ends it: no graceful shutdown. On k3d it kills the process on the node, and Kubernetes restarts the container under the same pod name; on another cluster it force-deletes the pod. After 10 s without a heartbeat (roomkit's default `heartbeat_timeout`), roomkit declares the worker lost. The gateway then replays the turn on a live worker: the user's message is already in the room, so it asks the agent to answer it again, and the page notes the replay. A turn sent to a worker that died at rest gets the same treatment. The gateway owns the room and attaches the last 50 events to every turn request, so the agent keeps the thread.
+`chaos` kills the process with SIGKILL, the way a panic or the OOM killer ends it: no graceful shutdown. In violent mode, the worker that takes your question crashes half a second into the turn. The replayed turn is spared, so each question crashes once and is then answered, and the next question crashes the next worker. The loops never touch the last ready worker, and have a new pod replace each one they crash: a container killed again and again makes Kubernetes wait longer and longer before restarting it (CrashLoopBackOff). A single crash lets Kubernetes restart the container under the same pod name. On k3d the kill happens on the node; on another cluster, `chaos` force-deletes the pod. After 10 s without a heartbeat (roomkit's default `heartbeat_timeout`), roomkit declares the worker lost. The gateway then replays the turn on a live worker: the user's message is already in the room, so it asks the agent to answer it again, and the page notes the replay. A turn sent to a worker that died at rest gets the same treatment. The gateway owns the room and attaches the last 50 events to every turn request, so the agent keeps the thread.
 
 On a graceful shutdown (`./demo kube delete pod`, scale down, rolling update), the worker finishes its running turns before leaving the registry, and nothing needs replaying. A gateway is different: it holds its rooms and voice calls in memory, so crashing one ends its conversations.
 

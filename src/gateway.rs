@@ -234,15 +234,15 @@ impl ReasoningBackend for WorkerReasoning {
                 let _ = out.send(json!({"type":"working","via":"voice"})).await;
             }
             let start = Instant::now();
-            let ask = || {
+            let ask = |via| {
                 placed(
                     &self.kit,
                     &self.backend,
                     &room,
-                    instruct(&self.kit, &room, "voice", words.clone()),
+                    instruct(&self.kit, &room, via, words.clone()),
                 )
             };
-            let mut outcome = ask().await;
+            let mut outcome = ask("voice").await;
             if let Err(error) = &outcome
                 && error.is::<WorkerLost>()
             {
@@ -250,7 +250,7 @@ impl ReasoningBackend for WorkerReasoning {
                 if let Some(out) = &out {
                     let _ = out.send(frame).await;
                 }
-                outcome = ask().await;
+                outcome = ask("replay").await;
             }
             match outcome {
                 Ok((answer, served, moved)) => {

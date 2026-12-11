@@ -73,15 +73,16 @@ roomkit conserve le placement d’un agent dans sa room tant que son exécuteur 
 
 ## Perdre un worker
 
-Avec au moins deux workers, garde un onglet ouvert et `./demo logs` en marche. Note le pod en couleur dans le bandeau, pose une question, et pendant que le tour tourne, fais tomber ce pod :
+Avec au moins deux workers, garde un onglet ouvert et `./demo logs` en marche, lance le chaos, puis pose des questions :
 
 ```sh
-./demo chaos <suffixe du pod>   # un SIGKILL sur ce pod, par exemple ./demo chaos k586d
-./demo chaos                    # un SIGKILL sur un worker au hasard toutes les 20 s, jusqu’à Ctrl-C
-./demo chaos --every 10
+./demo chaos --violent          # fait tomber chaque worker dès qu’il commence un tour, jusqu’à Ctrl-C
+./demo chaos                    # fait tomber les workers l’un après l’autre, toutes les 10 s
+./demo chaos --every 5
+./demo chaos <suffixe du pod>   # fait tomber ce pod une fois, par exemple ./demo chaos k586d
 ```
 
-`chaos` tue le processus par SIGKILL, comme une panique ou l’OOM killer : pas d’arrêt gracieux. Sur k3d, il tue le processus sur le nœud et Kubernetes redémarre le conteneur sous le même nom de pod ; sur un autre cluster, il force la suppression du pod. Après 10 s sans heartbeat (le `heartbeat_timeout` par défaut de roomkit), roomkit déclare le worker perdu. La passerelle rejoue alors le tour sur un worker vivant : le message de l’utilisateur est déjà dans la room, elle demande donc à l’agent d’y répondre à nouveau, et la page signale la reprise. Un tour envoyé à un worker mort au repos est traité de la même façon. La passerelle possède la room et joint les 50 derniers événements à chaque requête de tour : l’agent garde le fil.
+`chaos` tue le processus par SIGKILL, comme une panique ou l’OOM killer : pas d’arrêt gracieux. En mode violent, le worker qui prend ta question tombe une demi-seconde après le début du tour. Le tour rejoué est épargné : chaque question tombe une fois puis reçoit sa réponse, et la question suivante fait tomber le worker suivant. Les boucles ne touchent jamais au dernier worker prêt, et remplacent chaque pod qu’elles font tomber par un nouveau : un conteneur tué encore et encore, Kubernetes attend de plus en plus longtemps avant de le relancer (CrashLoopBackOff). Un crash isolé laisse Kubernetes redémarrer le conteneur sous le même nom de pod. Sur k3d, le processus est tué sur le nœud ; sur un autre cluster, `chaos` force la suppression du pod. Après 10 s sans heartbeat (le `heartbeat_timeout` par défaut de roomkit), roomkit déclare le worker perdu. La passerelle rejoue alors le tour sur un worker vivant : le message de l’utilisateur est déjà dans la room, elle demande donc à l’agent d’y répondre à nouveau, et la page signale la reprise. Un tour envoyé à un worker mort au repos est traité de la même façon. La passerelle possède la room et joint les 50 derniers événements à chaque requête de tour : l’agent garde le fil.
 
 À l’arrêt gracieux (`./demo kube delete pod`, mise à l’échelle vers le bas, rolling update), le worker termine ses tours en cours avant de quitter le registre : rien à rejouer. Une passerelle, elle, garde ses rooms et ses appels en mémoire : la faire tomber termine ses conversations.
 

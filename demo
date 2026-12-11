@@ -114,5 +114,5 @@ case "${1:-}" in
       echo 'Reconnecting the TURN port-forward…' >&2
     done
     exit 1 ;;
-  *) echo 'Usage: ./demo up | down | deploy | logs | chaos [pod | --every s] | nodeports | forward | kube <kubectl arguments>' >&2; exit 2 ;;
+  *) echo 'Usage: ./demo up | down | deploy | logs | chaos [pod | --every s | --violent] | nodeports | forward | kube <kubectl arguments>' >&2; exit 2 ;;
 esac
