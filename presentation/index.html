@@ -356,21 +356,21 @@ AiChannel::new(
   <p class="chapter">Le déploiement cloud native</p><h2 id="cluster-t">Où s’exécute chaque partie de la conversation ?</h2>
   <div class="full-diagram">
     <svg class="diagram detailed" viewBox="0 0 1100 340" role="img" aria-label="Le navigateur dialogue avec la passerelle sur WebSocket et envoie l’audio via coturn. Dans k3s, Redis relie la passerelle aux workers. La passerelle appelle OpenAI pour l’audio, et les workers l’appellent pour la génération de texte.">
-      <rect class="echo" x="184" y="18" width="677" height="307" rx="18"/>
+      <rect class="echo" x="184" y="18" width="658" height="307" rx="18"/>
       <text class="svg-mono" x="207" y="46">k3s · namespace roomkit-demo</text>
       <g class="wire">
         <path d="M149 146 H367"/><path d="M78 178 V239 H209"/>
         <path d="M323 239 H363 Q383 239 393 213 L412 179"/>
         <path d="M508 145 H561 M671 145 H718"/>
-        <path d="M823 145 H933"/><path d="M436 112 V82 H969 V110"/>
+        <path d="M826 145 H954"/><path d="M436 112 V82 H993 V110"/>
       </g>
       <g class="box">
         <rect x="6" y="116" width="143" height="64" rx="12"/><rect x="209" y="211" width="114" height="57" rx="10"/>
-        <rect x="561" y="116" width="110" height="61" rx="10"/><rect x="930" y="110" width="153" height="75" rx="14"/>
+        <rect x="561" y="116" width="110" height="61" rx="10"/><rect x="954" y="110" width="129" height="75" rx="14"/>
       </g>
       <rect class="highlight" x="366" y="111" width="145" height="69" rx="11"/><rect class="highlight" x="716" y="111" width="110" height="69" rx="11"/>
-      <g class="label" text-anchor="middle"><text x="77" y="155">Navigateur</text><text x="266" y="247">coturn</text><text x="439" y="153">Passerelle</text><text x="616" y="154">Redis</text><text x="771" y="154">Worker</text><text x="1007" y="154">OpenAI</text></g>
-      <g class="sub" text-anchor="middle"><text x="258" y="134">WebSocket</text><text x="105" y="266">WebRTC / TURN</text><text x="351" y="266">SRTP</text><text x="686" y="70">transcription et synthèse</text><text x="893" y="200">génération</text><text x="602" y="211">tours et résultats</text></g>
+      <g class="label" text-anchor="middle"><text x="77" y="155">Navigateur</text><text x="266" y="247">coturn</text><text x="439" y="153">Passerelle</text><text x="616" y="154">Redis</text><text x="771" y="154">Worker</text><text x="1018.5" y="154">OpenAI</text></g>
+      <g class="sub" text-anchor="middle"><text x="258" y="134">WebSocket</text><text x="105" y="266">WebRTC / TURN</text><text x="351" y="266">SRTP</text><text x="686" y="70">transcription et synthèse</text><text x="898" y="133">génération</text><text x="602" y="211">tours et résultats</text></g>
     </svg>
     <ul class="mobile-flow"><li>Navigateur → passerelle via WebSocket pour le texte et la signalisation.</li><li>Navigateur ↔ coturn ↔ passerelle pour l’audio WebRTC.</li><li>Passerelle ↔ Redis ↔ workers pour les tours d’agent.</li><li>Passerelle ↔ OpenAI pour l’audio. Workers ↔ OpenAI pour le modèle texte.</li></ul>
   </div>
