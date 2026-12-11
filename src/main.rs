@@ -1,4 +1,5 @@
 mod fixture;
+mod frames;
 mod gateway;
 mod media;
 mod worker;

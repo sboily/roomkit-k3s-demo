@@ -1911,6 +1911,7 @@ dependencies = [
  "roomkit-providers-redis",
  "roomkit-providers-webrtc",
  "roomkit-realtime",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

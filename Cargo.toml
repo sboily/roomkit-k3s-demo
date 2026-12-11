@@ -14,6 +14,7 @@ roomkit-core = { git = "https://github.com/roomkit-live/roomkit-rs", rev = "0705
 roomkit-realtime = { git = "https://github.com/roomkit-live/roomkit-rs", rev = "07059c749f2463a0473fb9282262b1eea99d3925" }
 roomkit-providers-redis = { git = "https://github.com/roomkit-live/roomkit-providers", rev = "4e0071e7472403ba3e5347dbaa66391c1b4dae60" }
 roomkit-providers-openai = { git = "https://github.com/roomkit-live/roomkit-providers", rev = "4e0071e7472403ba3e5347dbaa66391c1b4dae60", features = ["live"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false }

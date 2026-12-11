@@ -2,6 +2,7 @@
 //! WebSocket. GPT-Live listens and speaks here, beside the call it holds.
 //! Every turn of the room's agent, written in the chat or delegated by the
 //! voice, runs on the worker Redis places the room on.
+use crate::frames::{CallState, Inbound, Outbound, Problem, Via, Who};
 use crate::media::{self, Media};
 use anyhow::{Result, anyhow, bail, ensure};
 use axum::{
@@ -55,7 +56,7 @@ Name a pod only by the part after its last hyphen, such as p9rtm.";
 /// What the gateway knows of a connected visitor: where their browser
 /// reads, and their voice session while a call is live.
 struct Visitor {
-    out: mpsc::Sender<Value>,
+    out: mpsc::Sender<Outbound>,
 }
 
 /// A visitor's voice line: the WebRTC peer of the current call, the calls'
@@ -244,7 +245,7 @@ impl ReasoningBackend for WorkerReasoning {
                 .get(room.as_str())
                 .map(|v| v.out.clone());
             if let Some(out) = &out {
-                let _ = out.send(json!({"type":"working","via":"voice"})).await;
+                let _ = out.send(Outbound::Working { via: Via::Voice }).await;
             }
             let start = Instant::now();
             let ask = |via| {
@@ -255,21 +256,21 @@ impl ReasoningBackend for WorkerReasoning {
                     instruct(&self.kit, &room, via, words.clone()),
                 )
             };
-            let mut outcome = ask("voice").await;
+            let mut outcome = ask(Via::Voice).await;
             if let Err(error) = &outcome
                 && error.is::<WorkerLost>()
             {
-                let frame = lost(&room, "voice", error);
+                let frame = lost(&room, Via::Voice, error);
                 if let Some(out) = &out {
                     let _ = out.send(frame).await;
                 }
-                outcome = ask("replay").await;
+                outcome = ask(Via::Replay).await;
             }
             match outcome {
                 Ok((answer, served, moved)) => {
                     if let Some(out) = out {
                         let _ = out
-                            .send(turn_frame(&room, "voice", &served, moved, start))
+                            .send(turn_frame(&room, Via::Voice, &served, moved, start))
                             .await;
                     }
                     Ok(ReasoningOutput {
@@ -282,7 +283,7 @@ impl ReasoningBackend for WorkerReasoning {
                     eprintln!("{} · voice turn failed: {error:#}", crate::tag(Some(&room)));
                     if let Some(out) = out {
                         let _ = out
-                            .send(problem("voice_turn_failed", "the voice turn failed"))
+                            .send(problem(Problem::VoiceTurnFailed, "the voice turn failed"))
                             .await;
                     }
                     Err(ChannelError::from(error.to_string()))
@@ -297,13 +298,13 @@ impl ReasoningBackend for WorkerReasoning {
 async fn instruct(
     kit: &RoomKit,
     room: &RoomId,
-    via: &str,
+    via: Via,
     words: String,
 ) -> Result<(String, EventId)> {
     let mut message = InboundMessage::new("chat".parse()?, "guest", TextContent::new(&words));
     message.event_type = EventType::Instruction;
     // Tells the worker's log why the turn runs: a voice delegation, or a replay.
-    message.metadata.insert("via".into(), via.into());
+    message.metadata.insert("via".into(), via.as_str().into());
     message.addressed_to = Some(vec!["assistant".parse()?]);
     let result = kit
         .process_inbound(
@@ -426,11 +427,11 @@ async fn placed<T>(
 /// Tell the browser, and the pod's log, which worker served a turn.
 fn turn_frame(
     room: &RoomId,
-    via: &str,
+    via: Via,
     served: &str,
     moved: Option<String>,
     start: Instant,
-) -> Value {
+) -> Outbound {
     let ms = start.elapsed().as_millis() as u64;
     println!(
         "{} · {via} turn served by {served} in {ms} ms",
@@ -439,7 +440,12 @@ fn turn_frame(
     if let Some(next) = &moved {
         println!("{} · room now held by {next}", crate::tag(Some(room)));
     }
-    json!({"type":"turn","via":via,"worker":served,"moved":moved,"ms":ms})
+    Outbound::Turn {
+        via,
+        worker: served.to_owned(),
+        moved,
+        ms,
+    }
 }
 
 fn lock(visitors: &Visitors) -> std::sync::MutexGuard<'_, HashMap<String, Visitor>> {
@@ -457,10 +463,11 @@ fn forward(visitors: &Visitors, event: &RoomEvent) {
         return;
     };
     let channel = event.source.channel_id.as_str();
-    let agent = if channel == "voice" { "voice" } else { "text" };
     if event.r#type == EventType::ToolCallStart {
         if let EventContent::ToolCall(tool) = &event.content {
-            let _ = out.try_send(json!({"type":"tool","agent":agent,"name":tool.tool_name}));
+            let _ = out.try_send(Outbound::Tool {
+                name: tool.tool_name.clone(),
+            });
         }
         return;
     }
@@ -475,8 +482,8 @@ fn forward(visitors: &Visitors, event: &RoomEvent) {
         return;
     }
     let who = match channel {
-        "chat" => "you",
-        "assistant" => "text",
+        "chat" => Who::You,
+        "assistant" => Who::Agent,
         _ => return,
     };
     let (text, image) = match &event.content {
@@ -490,7 +497,7 @@ fn forward(visitors: &Visitors, event: &RoomEvent) {
         ),
         _ => return,
     };
-    let _ = out.try_send(json!({"type":"message","who":who,"text":text,"image":image}));
+    let _ = out.try_send(Outbound::Message { who, text, image });
 }
 
 async fn image(State(app): State<App>, Path(id): Path<String>) -> Response {
@@ -548,10 +555,10 @@ async fn upgrade(State(app): State<App>, headers: HeaderMap, ws: WebSocketUpgrad
         })
 }
 
-async fn send(socket: &mut WebSocket, frame: Value) -> Result<()> {
+async fn send(socket: &mut WebSocket, frame: &Outbound) -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(10),
-        socket.send(Message::Text(frame.to_string().into())),
+        socket.send(Message::Text(serde_json::to_string(frame)?.into())),
     )
     .await??;
     Ok(())
@@ -585,16 +592,17 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
         ] {
             app.kit.attach_channel(&room, &id.parse()?, options).await?;
         }
-        send(
-            socket,
-            json!({"type":"ready","gateway":app.pod,"room":room.as_str(),"mode":app.mode}),
-        )
-        .await?;
+        let ready = Outbound::Ready {
+            gateway: app.pod.clone(),
+            room: room.as_str().to_owned(),
+            mode: app.mode.clone(),
+        };
+        send(socket, &ready).await?;
         println!("{} · opened", crate::tag(Some(&room)));
         // The browser shows the worker pool and the room's holder as they change.
         let (mut ticker, mut shown, mut seen) = (
             tokio::time::interval(Duration::from_millis(1500)),
-            Value::Null,
+            None,
             Instant::now(),
         );
         loop {
@@ -604,17 +612,17 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                     seen = Instant::now();
                     match frame? {
                         Message::Text(text) => {
-                            let handled = match serde_json::from_str(&text) {
+                            let handled = match serde_json::from_str::<Inbound>(&text) {
                                 Ok(frame) => handle(app, &room, &out, &mut line, &mut tasks, frame).await,
                                 Err(error) => Err(error.into()),
                             };
                             match handled {
-                                Ok(Some(reply)) => send(socket, reply).await?,
+                                Ok(Some(reply)) => send(socket, &reply).await?,
                                 Ok(None) => {}
                                 Err(error) => {
                                     eprintln!("Room {room}: {error}");
-                                    let code = error.downcast_ref::<Refusal>().map_or("bad_frame", |r| r.0);
-                                    send(socket, problem(code, &error.to_string())).await?;
+                                    let code = error.downcast_ref::<Refusal>().map_or(Problem::BadFrame, |r| r.0);
+                                    send(socket, &problem(code, &error.to_string())).await?;
                                 }
                             }
                         }
@@ -622,7 +630,7 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                         _ => {}
                     }
                 }
-                Some(frame) = outbox.recv() => send(socket, frame).await?,
+                Some(frame) = outbox.recv() => send(socket, &frame).await?,
                 _ = ticker.tick() => {
                     // A call talks over WebRTC, not this socket: it keeps the room open.
                     if line.peer.is_some() {
@@ -630,9 +638,11 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
                     }
                     ensure!(seen.elapsed() < Duration::from_secs(600), "idle for ten minutes");
                     if let (Ok(pool), Ok(held)) = (workers(&app.kit).await, holder(&app.backend, &room).await) {
-                        let frame = json!({"type":"pool","workers":pool,"holder":held});
+                        let frame = Some(Outbound::Pool { workers: pool, holder: held });
                         if frame != shown {
-                            send(socket, frame.clone()).await?;
+                            if let Some(frame) = &frame {
+                                send(socket, frame).await?;
+                            }
                             shown = frame;
                         }
                     }
@@ -674,13 +684,13 @@ async fn connection(app: &App, socket: &mut WebSocket) -> Result<()> {
 async fn handle(
     app: &App,
     room: &RoomId,
-    out: &mpsc::Sender<Value>,
+    out: &mpsc::Sender<Outbound>,
     line: &mut Line,
     tasks: &mut JoinSet<()>,
-    frame: Value,
-) -> Result<Option<Value>> {
-    match frame["type"].as_str() {
-        Some("offer") => {
+    frame: Inbound,
+) -> Result<Option<Outbound>> {
+    match frame {
+        Inbound::Offer { sdp } => {
             // A call that ended on its own left its peer closed: it is over.
             if line
                 .peer
@@ -691,16 +701,13 @@ async fn handle(
             }
             ensure!(
                 line.peer.is_none(),
-                Refusal("one_call", "one call at a time")
+                Refusal(Problem::OneCall, "one call at a time")
             );
-            let sdp = frame["sdp"]
-                .as_str()
-                .ok_or_else(|| anyhow!("missing SDP"))?;
             let config = WebRtcConfig {
                 bind_address: (env::var("POD_IP")?.parse::<std::net::IpAddr>()?, 0).into(),
                 ..Default::default()
             };
-            let (connection, answer) = WebRtcConnection::answer(sdp.to_owned(), config)
+            let (connection, answer) = WebRtcConnection::answer(sdp, config)
                 .await
                 .map_err(anyhow::Error::from_boxed)?;
             line.peer = Some(connection.clone());
@@ -709,32 +716,40 @@ async fn handle(
             let (app, room, out) = (app.clone(), room.clone(), out.clone());
             line.sessions
                 .spawn(async move { call(app, room, out, connection, number).await });
-            Ok(Some(json!({"type":"answer","sdp":answer,"call":number})))
+            Ok(Some(Outbound::Answer {
+                sdp: answer,
+                call: number,
+            }))
         }
-        Some("hangup") => {
+        Inbound::Hangup => {
             if let Some(peer) = line.peer.take() {
                 peer.close().await;
             }
             Ok(None)
         }
-        Some("chat") => {
-            let text = frame["text"].as_str().unwrap_or_default().trim().to_owned();
-            ensure!(text.len() <= 4000, Refusal("too_long", "message too long"));
-            let content: EventContent = match frame["image"].as_str() {
+        Inbound::Chat { text, image } => {
+            let text = text.trim().to_owned();
+            ensure!(
+                text.len() <= 4000,
+                Refusal(Problem::TooLong, "message too long")
+            );
+            let content: EventContent = match image {
                 Some(data) => {
                     ensure!(
                         data.len() <= media::MAX_BYTES / 3 * 4 + 4,
-                        Refusal("too_heavy", "image too large")
+                        Refusal(Problem::TooHeavy, "image too large")
                     );
                     let bytes = STANDARD.decode(data)?;
-                    let mime = media::sniff(&bytes)
-                        .ok_or(Refusal("image_type", "send a PNG, JPEG, WebP or GIF image"))?;
+                    let mime = media::sniff(&bytes).ok_or(Refusal(
+                        Problem::ImageType,
+                        "send a PNG, JPEG, WebP or GIF image",
+                    ))?;
                     let mut image = app.media.put(room, &bytes, mime).await?;
                     image.caption = Some(text).filter(|t| !t.is_empty());
                     EventContent::Media(image)
                 }
                 None => {
-                    ensure!(!text.is_empty(), Refusal("empty", "empty message"));
+                    ensure!(!text.is_empty(), Refusal(Problem::Empty, "empty message"));
                     TextContent::new(&text).into()
                 }
             };
@@ -757,38 +772,41 @@ async fn handle(
                 if let Err(error) = &outcome
                     && error.is::<WorkerLost>()
                 {
-                    let _ = out.send(lost(&room, "chat", error)).await;
+                    let _ = out.send(lost(&room, Via::Chat, error)).await;
                     // The user's message is in the room already: the agent
                     // answers it again, and the page shows that answer.
                     let replay = async {
                         let (answer, id) =
-                            instruct(&app.kit, &room, "replay", REPLAY.into()).await?;
+                            instruct(&app.kit, &room, Via::Replay, REPLAY.into()).await?;
                         let _ = out
-                            .send(json!({"type":"message","who":"text","text":answer,"image":null}))
+                            .send(Outbound::Message {
+                                who: Who::Agent,
+                                text: answer,
+                                image: None,
+                            })
                             .await;
                         Ok(((), id))
                     };
                     outcome = placed(&app.kit, &app.backend, &room, replay).await;
                 }
                 let frame = match outcome {
-                    Ok(((), served, moved)) => turn_frame(&room, "chat", &served, moved, start),
+                    Ok(((), served, moved)) => turn_frame(&room, Via::Chat, &served, moved, start),
                     Err(error) => {
                         eprintln!("{} · chat turn failed: {error:#}", crate::tag(Some(&room)));
-                        problem("turn_failed", "the turn failed")
+                        problem(Problem::TurnFailed, "the turn failed")
                     }
                 };
                 let _ = out.send(frame).await;
             });
             Ok(None)
         }
-        _ => bail!(Refusal("unknown", "unknown frame type")),
     }
 }
 
 /// A frame the gateway refuses. The browser words the problem from its code,
 /// in the page's language; the message is for logs and scripts.
 #[derive(Debug)]
-struct Refusal(&'static str, &'static str);
+struct Refusal(Problem, &'static str);
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -798,8 +816,11 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-fn problem(code: &str, message: &str) -> Value {
-    json!({"type":"error","code":code,"message":message})
+fn problem(code: Problem, message: &str) -> Outbound {
+    Outbound::Error {
+        code,
+        message: message.to_owned(),
+    }
 }
 
 /// One chat message, answered on the worker Redis places the room on.
@@ -849,13 +870,13 @@ fn settled(blocked: bool, error: Option<&roomkit::model::ErrorRecord>) -> Result
 const REPLAY: &str = "The worker that was answering the user's last message crashed before it finished. Answer that message now.";
 
 /// Tell the browser, and the pod's log, that a turn is replayed elsewhere.
-fn lost(room: &RoomId, via: &str, error: &anyhow::Error) -> Value {
+fn lost(room: &RoomId, via: Via, error: &anyhow::Error) -> Outbound {
     println!(
         "{} · {via} turn lost with its worker ({}) → replaying on a live worker",
         crate::tag(Some(room)),
         crate::clip(&error.to_string(), 90)
     );
-    json!({"type":"lost","via":via})
+    Outbound::Lost { via }
 }
 
 /// A GPT-Live session lives as long as the browser's WebRTC call. Its frames
@@ -864,11 +885,14 @@ fn lost(room: &RoomId, via: &str, error: &anyhow::Error) -> Value {
 async fn call(
     app: App,
     room: RoomId,
-    out: mpsc::Sender<Value>,
+    out: mpsc::Sender<Outbound>,
     peer: Arc<WebRtcConnection>,
     number: u64,
 ) {
-    let ended = json!({"type":"voice","state":"ended","call":number});
+    let ended = Outbound::Voice {
+        state: CallState::Ended,
+        call: number,
+    };
     let Ok(guest) = "guest".parse() else { return };
     let start = app.voice.start_session(
         room.clone(),
@@ -891,7 +915,10 @@ async fn call(
         Ok(session) => {
             println!("{} · voice call live", crate::tag(Some(&room)));
             let _ = out
-                .send(json!({"type":"voice","state":"live","call":number}))
+                .send(Outbound::Voice {
+                    state: CallState::Live,
+                    call: number,
+                })
                 .await;
             peer.closed().await;
             app.voice.end_session(&session).await;
@@ -900,7 +927,10 @@ async fn call(
         Err(error) => {
             eprintln!("Room {room}: voice session failed: {error}");
             let _ = out
-                .send(problem("voice_failed", "the voice session did not start"))
+                .send(problem(
+                    Problem::VoiceFailed,
+                    "the voice session did not start",
+                ))
                 .await;
             peer.close().await;
         }
