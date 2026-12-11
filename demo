@@ -56,7 +56,8 @@ deploy() {
     printf '%s' "$password" | kube create secret generic turn --from-file=password=/dev/stdin
   fi
   kube create configmap settings --from-literal="DEMO_MODE=$mode" --from-literal="OPENAI_BASE_URL=$base" --from-literal="LIVE_URL=$live" \
-    --from-literal="REASONING_MODEL=${REASONING_MODEL:-gpt-6.1-terra}" --from-literal="LIVE_MODEL=${LIVE_MODEL:-gpt-live-1.1}" \
+    --from-literal="REASONING_MODEL=${REASONING_MODEL:-gpt-6.1-terra}" --from-literal="REASONING_EFFORT=${REASONING_EFFORT:-low}" \
+    --from-literal="LIVE_MODEL=${LIVE_MODEL:-gpt-live-1.1}" \
     --from-literal="LIVE_VOICE=${LIVE_VOICE:-brise}" --from-literal="IMAGE_MODEL=${IMAGE_MODEL:-gpt-image-2.6-flare}" \
     --from-literal="IMAGE_QUALITY=${IMAGE_QUALITY:-medium}" --from-literal="REDIS_URL=redis://redis:6379" \
     --from-literal="LOST_AFTER_S=${LOST_AFTER_S:-3}" \

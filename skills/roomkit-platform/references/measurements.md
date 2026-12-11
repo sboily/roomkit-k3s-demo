@@ -21,5 +21,5 @@ A k3s ARM64 cluster on a laptop, a Docker VM with 4 vCPUs, two gateways. Load te
 
 ## With OpenAI
 
-- Text answer in 2.1 s, drawing in 10 to 13 s, description of a photo in 1.6 s.
-- Voice session ready in 1 to 2 s. A delegated voice turn takes 2.5 to 3.5 s on the worker.
+- With the `low` reasoning effort: a text answer with a tool call in 2.0 to 2.5 s, the platform explained, skill included, in 3.4 s, a drawing in 7 to 10 s, a photo described in 1.6 s.
+- Voice session ready in 1 to 2 s. A delegated voice turn takes 2.2 s on the worker.

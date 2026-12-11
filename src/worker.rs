@@ -25,9 +25,11 @@ You answer the chat and you think for a voice agent: an instruction holding a vo
 so answer it in one or two short sentences meant to be spoken, without lists or markdown, naming a pod only by the part after its last hyphen, such as p9rtm. \
 Otherwise reply in the user's language in two or three short sentences. You can see the images the user sends. \
 When the user asks for a picture, call generate_image with a vivid, detailed description, then say in one sentence what you drew. \
+Never draw a picture the conversation already shows: a yes or an okay after a drawing confirms it, so say it is in the chat. \
 When asked where you run or about your pod, call locate_agent and give the pod and how many workers share the load; name the node only when asked. \
 When asked to change, switch or move pod or worker, call switch_pod and say which pod the conversation moves to. \
-When asked how the demo, the platform, RoomKit or the Kubernetes setup works, activate the roomkit-platform skill before answering.";
+When asked how the demo, the platform, RoomKit or the Kubernetes setup works, activate the roomkit-platform skill before answering, \
+once per conversation: once active, answer from it.";
 
 /// What `locate_agent` and `switch_pod` need to know about this process.
 #[derive(Clone)]
@@ -204,6 +206,8 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
     config.base_url = env::var("OPENAI_BASE_URL").ok();
     // GPT-6.1 Terra calls tools through the Responses API only.
     config.api = OpenAiApi::Responses;
+    // Less thinking, a faster answer: the voice waits on every call.
+    config.reasoning_effort = env::var("REASONING_EFFORT").ok().filter(|e| !e.is_empty());
     let provider = OpenAi::new(config)?;
     let skills = SkillRegistry::default();
     let directory = env::var("SKILLS_DIR").unwrap_or_else(|_| "skills".into());
@@ -272,6 +276,7 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
         system_prompt: Some(PROMPT.into()),
         image_resolver: Some(Arc::new(media)),
         skills: Some(skills),
+        serialize_room_turns: true,
         ..Default::default()
     };
     let executor = TurnExecutor::new(

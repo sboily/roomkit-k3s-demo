@@ -31,7 +31,7 @@ The launcher stores the key in the **`openai` Kubernetes Secret** of the `roomki
 | Role | Default model | Variable |
 | --- | --- | --- |
 | Voice: listening and speaking | `gpt-live-1.1`, voice `brise` | `LIVE_MODEL`, `LIVE_VOICE` |
-| Agent: chat and the voice's reasoning | `gpt-6.1-terra` | `REASONING_MODEL` |
+| Agent: chat and the voice's reasoning | `gpt-6.1-terra`, `low` reasoning effort | `REASONING_MODEL`, `REASONING_EFFORT` |
 | Drawing | `gpt-image-2.6-flare`, `medium` quality | `IMAGE_MODEL`, `IMAGE_QUALITY` |
 
 GPT-Live listens and speaks at the same time. When it has to think or act, it delegates in integrator mode: the gateway turns the delegation into a roomkit instruction addressed to the room's agent, which runs on a worker with Terra and its tools, then GPT-Live speaks the answer. Chat and voice share one agent, on the same worker. The agent calls Terra through the Responses API, the only one through which GPT-6.1 Terra accepts tools. [OpenAI models](https://developers.openai.com/api/docs/models) · [GPT-Live](https://developers.openai.com/api/docs/guides/live) · [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation) · [Image generation](https://developers.openai.com/api/docs/guides/image-generation)

@@ -31,7 +31,7 @@ Le lanceur place la clé dans le **Secret Kubernetes `openai`** du namespace `ro
 | Rôle | Modèle par défaut | Variable |
 | --- | --- | --- |
 | Voix : écoute et parole | `gpt-live-1.1`, voix `brise` | `LIVE_MODEL`, `LIVE_VOICE` |
-| Agent : chat et raisonnement de la voix | `gpt-6.1-terra` | `REASONING_MODEL` |
+| Agent : chat et raisonnement de la voix | `gpt-6.1-terra`, effort de raisonnement `low` | `REASONING_MODEL`, `REASONING_EFFORT` |
 | Dessin | `gpt-image-2.6-flare`, qualité `medium` | `IMAGE_MODEL`, `IMAGE_QUALITY` |
 
 GPT-Live écoute et parle en même temps. Quand il faut réfléchir ou agir, il délègue en mode intégrateur : la passerelle transforme la délégation en instruction roomkit adressée à l’agent de la room, qui tourne sur un worker avec Terra et ses outils, puis GPT-Live dit la réponse. Le chat et la voix partagent donc un seul agent, sur le même worker. Il appelle Terra par la Responses API, la seule par laquelle GPT-6.1 Terra accepte des outils. [Modèles OpenAI](https://developers.openai.com/api/docs/models) · [GPT-Live](https://developers.openai.com/api/docs/guides/live) · [Délégation GPT-Live](https://developers.openai.com/api/docs/guides/live-delegation) · [Génération d’images](https://developers.openai.com/api/docs/guides/image-generation)

@@ -92,8 +92,11 @@ pub async fn run(backend: RedisTurnBackend) -> Result<()> {
         ChannelType::WEBSOCKET,
         Default::default(),
     ))?;
+    // One turn at a time in a room: a turn waits for the one before it and
+    // reads its answer, so a voice "yes" during a drawing never draws again.
     kit.register_channel(ChannelDeclaration {
         identity: Some(AgentIdentity::default()),
+        serializes_room_turns: true,
         ..ChannelDeclaration::new("assistant".parse()?)
     })?;
     let pod = env::var("HOSTNAME")?;
