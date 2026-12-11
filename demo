@@ -40,10 +40,13 @@ nodeports() {
   kube patch svc turn --type=merge -p '{"spec":{"type":"NodePort","ports":[{"port":3478,"targetPort":3478,"nodePort":30478}]}}'
 }
 deploy() {
-  local mode=${MODE:-fixture} base key password
+  local mode=${MODE:-fixture} base live key password
   case "$mode" in
-    fixture) key=fixture; base=http://fixture:8080/v1 ;;
-    openai) key=${OPENAI_API_KEY:?Export OPENAI_API_KEY for MODE=openai}; base=https://api.openai.com/v1 ;;
+    fixture) key=fixture; base=http://fixture:8080/v1; live=ws://fixture:8080/v1/live/sessions ;;
+    openai)
+      if [[ -z ${OPENAI_API_KEY:-} && -n ${OPENAI_KEY_FILE:-} ]]; then key=$(tr -d '[:space:]' < "$OPENAI_KEY_FILE"); else key=${OPENAI_API_KEY:-}; fi
+      [[ -n "$key" ]] || { echo 'Export OPENAI_API_KEY, or OPENAI_KEY_FILE naming a file that holds it, for MODE=openai' >&2; return 2; }
+      base=https://api.openai.com/v1; live=wss://api.openai.com/v1/live/sessions ;;
     *) echo 'MODE must be fixture or openai' >&2; return 2 ;;
   esac
   kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
@@ -52,8 +55,10 @@ deploy() {
     password=$(openssl rand -hex 24)
     printf '%s' "$password" | kube create secret generic turn --from-file=password=/dev/stdin
   fi
-  kube create configmap settings --from-literal="DEMO_MODE=$mode" --from-literal="OPENAI_BASE_URL=$base" \
-    --from-literal="CHAT_MODEL=${CHAT_MODEL:-gpt-5.4-mini}" --from-literal="REDIS_URL=redis://redis:6379" \
+  kube create configmap settings --from-literal="DEMO_MODE=$mode" --from-literal="OPENAI_BASE_URL=$base" --from-literal="LIVE_URL=$live" \
+    --from-literal="REASONING_MODEL=${REASONING_MODEL:-gpt-6.1-terra}" --from-literal="LIVE_MODEL=${LIVE_MODEL:-gpt-live-1.1}" \
+    --from-literal="LIVE_VOICE=${LIVE_VOICE:-brise}" --from-literal="IMAGE_MODEL=${IMAGE_MODEL:-gpt-image-2.6-flare}" \
+    --from-literal="IMAGE_QUALITY=${IMAGE_QUALITY:-medium}" --from-literal="REDIS_URL=redis://redis:6379" \
     --from-literal="TURN_URL=${TURN_URL:-turn:127.0.0.1:3478?transport=tcp}" --dry-run=client -o yaml | apply_generated
   kube apply -f k8s/redis.yaml
   kube rollout status deployment/redis --timeout=240s
@@ -88,6 +93,8 @@ case "${1:-}" in
   deploy) deploy ;;
   kube) local_config; shift; kube "$@" ;;
   nodeports) local_config; nodeports ;;
+  logs) local_config; exec uv run --quiet scripts/logs.py ;;
+  chaos) local_config; shift; exec uv run --quiet scripts/chaos.py "$@" ;;
   forward)
     local_config
     logs=$(mktemp -d)
@@ -107,5 +114,5 @@ case "${1:-}" in
       echo 'Reconnecting the TURN port-forward…' >&2
     done
     exit 1 ;;
-  *) echo 'Usage: ./demo up | down | deploy | nodeports | forward | kube <kubectl arguments>' >&2; exit 2 ;;
+  *) echo 'Usage: ./demo up | down | deploy | logs | chaos [pod | --every s] | nodeports | forward | kube <kubectl arguments>' >&2; exit 2 ;;
 esac

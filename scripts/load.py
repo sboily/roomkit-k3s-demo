@@ -2,7 +2,9 @@
 # requires-python = ">=3.11"
 # dependencies = ["aiortc==1.14.0", "numpy>=1.26,<3", "websockets>=14,<17"]
 # ///
-"""Concurrent RoomKit conversations over WebSocket and real Opus/WebRTC."""
+"""Concurrent RoomKit conversations over the gateways: chat messages, and
+GPT-Live calls over real Opus/WebRTC. Every turn, written or spoken, runs on
+the worker pool."""
 
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from websockets.asyncio.client import connect
 
 RATE = 48000
 QUESTION = "Which Kubernetes pod is executing this turn? Use locate_agent and give its exact name."
+# The fixture speaks the worker's answer to a spoken question as an 880 Hz tone.
 
 
 class Microphone(AudioStreamTrack):
@@ -63,13 +66,25 @@ class Microphone(AudioStreamTrack):
         return frame
 
 
-async def read(socket, expected: str) -> dict:
-    message = json.loads(await socket.recv())
-    if message.get("type") != expected:
-        raise ValueError(
-            f"expected {expected}, received {message.get('type')}: {message.get('message', '')}"
-        )
-    return message
+class Frames:
+    """Reads the gateway's frames in the background: room events arrive at any time."""
+
+    def __init__(self, socket) -> None:
+        self.socket = socket
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.task = asyncio.create_task(self.pump())
+
+    async def pump(self) -> None:
+        async for raw in self.socket:
+            await self.queue.put(json.loads(raw))
+
+    async def expect(self, *types: str, who: str | None = None) -> dict:
+        while True:
+            message = await self.queue.get()
+            if message.get("type") == "error":
+                raise ValueError(message.get("message", "gateway error"))
+            if message.get("type") in types and (who is None or message.get("who") == who):
+                return message
 
 
 async def hear(track, audible: asyncio.Event, fixture: bool) -> None:
@@ -89,7 +104,7 @@ async def hear(track, audible: asyncio.Event, fixture: bool) -> None:
 
 
 async def open_peer(
-    socket, mic: Microphone, fixture: bool, tasks: list, peer, audible
+    socket, frames: Frames, mic: Microphone, fixture: bool, tasks: list, peer, audible
 ) -> None:
     connected = asyncio.Event()
 
@@ -105,13 +120,14 @@ async def open_peer(
     peer.addTrack(mic)
     await peer.setLocalDescription(await peer.createOffer())
     await socket.send(json.dumps({"type": "offer", "sdp": peer.localDescription.sdp}))
-    answer = await read(socket, "answer")
+    answer = await frames.expect("answer")
     await peer.setRemoteDescription(
         RTCSessionDescription(sdp=answer["sdp"], type="answer")
     )
     await connected.wait()
     if peer.connectionState != "connected":
         raise RuntimeError("ICE/DTLS connection failed")
+    await frames.expect("voice")
 
 
 def input_samples(path: Path | None) -> np.ndarray:
@@ -155,7 +171,13 @@ async def run(args) -> int:
         + "/ws"
     )
     latencies = defaultdict(list)
-    workers, gateways, errors = Counter(), Counter(), Counter()
+    workers, voice_workers, gateways, gateways_voice, errors = (
+        Counter(),
+        Counter(),
+        Counter(),
+        Counter(),
+        Counter(),
+    )
     semaphore = asyncio.Semaphore(args.concurrency)
 
     async def room(index: int) -> None:
@@ -168,50 +190,56 @@ async def run(args) -> int:
             peer = None
             try:
                 async with connect(
-                    url, open_timeout=args.timeout, close_timeout=2
+                    url, open_timeout=args.timeout, close_timeout=2, max_size=8 * 2**20
                 ) as socket:
+                    frames = Frames(socket)
+                    tasks.append(frames.task)
                     async with asyncio.timeout(args.timeout):
-                        welcome = await read(socket, "ready")
+                        welcome = await frames.expect("ready")
                         if welcome["mode"] != config["mode"]:
                             raise ValueError("gateway mode changed")
                         gateways[welcome["gateway"]] += 1
                         if voice:
                             mic, audible = Microphone(samples), asyncio.Event()
                             peer = RTCPeerConnection(rtc)
-                            await open_peer(socket, mic, fixture, tasks, peer, audible)
+                            await open_peer(socket, frames, mic, fixture, tasks, peer, audible)
                     for _ in range(args.turns):
                         async with asyncio.timeout(args.timeout):
                             if voice:
-                                await socket.send('{"type":"record"}')
-                                await read(socket, "recording")
-                                mic.speak()
-                                await asyncio.sleep(len(samples) / RATE + 0.25)
+                                # GPT-Live is full duplex: speak, then time the first audible
+                                # answer, which a worker thought through before GPT-Live said it.
                                 audible.clear()
-                            start = time.perf_counter()
-                            frame = (
-                                {"type": "stop"}
-                                if voice
-                                else {"type": "chat", "text": QUESTION}
-                            )
-                            await socket.send(json.dumps(frame))
-                            reply = await read(socket, "reply")
-                            if (
-                                reply["room"] != welcome["room"]
-                                or reply["source"] != mode
-                                or not reply["text"].strip()
-                            ):
-                                raise ValueError("invalid or cross-room reply")
-                            if fixture and reply["worker"] not in reply["text"]:
-                                raise ValueError("tool result and executor disagree")
-                            if voice:
+                                mic.speak()
+                                await asyncio.sleep(len(samples) / RATE)
+                                start = time.perf_counter()
                                 await audible.wait()
-                            elapsed = time.perf_counter() - start
-                            if voice:
-                                await read(socket, "played")
-                                # Wait out the last queued audio before checking the next reply.
-                                await asyncio.sleep(0.35)
+                                elapsed = time.perf_counter() - start
+                                done = await frames.expect("turn")
+                                while done.get("via") != "voice":
+                                    done = await frames.expect("turn")
+                                # Let the answer finish before the next question.
+                                await asyncio.sleep(2.5)
+                                gateways_voice[welcome["gateway"]] += 1
+                                voice_workers[done["worker"]] += 1
+                            else:
+                                start = time.perf_counter()
+                                await socket.send(json.dumps({"type": "chat", "text": QUESTION}))
+                                # Room events reach the browser through a hook, so the
+                                # agent's message and the turn's end come in either order.
+                                reply = done = None
+                                while reply is None or done is None:
+                                    frame = await frames.expect("message", "turn")
+                                    if frame["type"] == "turn":
+                                        done = frame
+                                    elif frame.get("who") == "text":
+                                        reply = frame
+                                elapsed = time.perf_counter() - start
+                                if not reply["text"].strip():
+                                    raise ValueError("empty reply")
+                                if fixture and done["worker"] not in reply["text"]:
+                                    raise ValueError("tool result and executor disagree")
+                                workers[done["worker"]] += 1
                             latencies[mode].append(round(elapsed * 1000, 1))
-                            workers[reply["worker"]] += 1
             except Exception as exc:  # noqa: BLE001 - report each failed session, let its peers finish.
                 errors[f"{mode}: {type(exc).__name__} {str(exc)[:160]}"] += 1
             finally:
@@ -234,7 +262,7 @@ async def run(args) -> int:
                 for p in (50, 95, 99)
             },
         }
-    success = sum(workers.values())
+    success = sum(len(times) for times in latencies.values())
     print(
         json.dumps(
             {
@@ -246,7 +274,9 @@ async def run(args) -> int:
                 "elapsed_s": round(duration, 2),
                 "turns_per_s": round(success / duration, 2),
                 "latency": summary,
-                "turns_per_worker": workers,
+                "text_turns_per_worker": workers,
+                "voice_turns_per_worker": voice_workers,
+                "voice_turns_per_gateway": gateways_voice,
                 "rooms_per_gateway": gateways,
                 "session_errors": errors,
             },
@@ -256,7 +286,7 @@ async def run(args) -> int:
     return int(
         bool(errors)
         or success != args.rooms * args.turns
-        or len(workers) < args.min_workers
+        or len(workers + voice_workers) < args.min_workers
     )
 
 
