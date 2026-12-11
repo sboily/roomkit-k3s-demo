@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Une présentation de RoomKit à travers un agent voix et texte distribué sur k3s.">
+<title>RoomKit · Un agent voix et texte sur Kubernetes</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#102f32; --muted:#415d5e; --paper:#f5f3e9; --line:#bccbc3;
+  --teal:#07665d; --tint:#d9eae0; --coral:#ef875a; --gold:#f4c97b;
+  --mono:"IBM Plex Mono",ui-monospace,"SFMono-Regular",Consolas,monospace;
+  --sans:Inter,"Avenir Next",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#0a2023;color:var(--ink);font-family:var(--sans);font-size:17px}
+button,a{touch-action:manipulation}
+button{font:inherit;cursor:pointer}
+:focus-visible{outline:3px solid #ba510d;outline-offset:4px}
+button:disabled{opacity:.42;cursor:default}
+main{min-height:calc(100vh - 60px);min-height:calc(100dvh - 60px);display:grid;place-items:center}
+.deck{width:min(100vw,calc((100vh - 60px)*1.7777778));width:min(100vw,calc((100dvh - 60px)*1.7777778));container-type:inline-size}
+.slide{position:relative;width:100%;aspect-ratio:16/9;background:var(--paper);padding:3.35cqw 5.25cqw 3.3cqw;
+  display:flex;flex-direction:column;gap:1.65cqw;font-size:1.78cqw;line-height:1.38;overflow:hidden}
+.js .slide:not(.current){display:none}
+.slide.dark{--paper:#103336;--ink:#f7f4e8;--muted:#c2d8cf;--line:#426768;--teal:#9edfc5;--tint:#23494a;color:var(--ink)}
+.chapter{display:flex;align-items:center;gap:.85cqw;color:var(--teal);font:650 1.02cqw/1.3 var(--mono);letter-spacing:.1em;text-transform:uppercase;margin:0}
+.chapter::before{content:"";width:2.9cqw;height:3px;background:currentColor}
+h1,h2,h3,p,figure,ol,dl,dd,pre,blockquote{margin:0}
+h1,h2,h3{line-height:1.06;letter-spacing:-.055em;text-wrap:balance}
+h1{font-size:6.65cqw;font-weight:690}h2{font-size:4.15cqw;font-weight:680}h3{font-size:2.25cqw;font-weight:670}
+.lead{font-size:2.15cqw;line-height:1.35;max-width:68ch;color:var(--muted);text-wrap:pretty}
+.small,.fine{color:var(--muted);line-height:1.42}.small{font-size:1.52cqw}.fine{font-size:1.25cqw}
+code,kbd,pre{font-family:var(--mono)}p code,dd code,li code,td code{font-size:.9em}
+.hero{display:grid;grid-template-columns:1.08fr .92fr;align-items:center;gap:2.2cqw;flex:1}
+.hero h1 span{display:block;color:#a9dfc1}.hero .lead{margin-top:2cqw;font-size:2.12cqw;max-width:34ch}
+.footline{padding-top:1.2cqw;border-top:1px solid var(--line);margin-top:auto;font:500 1.13cqw/1.35 var(--mono);color:var(--muted)}
+.footline a{color:inherit;text-underline-offset:.2em}
+.columns{display:grid;grid-template-columns:1fr 1fr;gap:3.2cqw;align-items:center;flex:1}
+.columns.wide{grid-template-columns:1.35fr 1fr}.columns.narrow{grid-template-columns:.88fr 1.12fr}
+.stack{display:grid;gap:1.4cqw;align-content:center}.text-list{display:grid;gap:1.2cqw}
+.text-list div{border-top:1px solid var(--line);padding-top:.8cqw}
+dt{font-weight:700;margin-bottom:.24cqw}dd{color:var(--muted);font-size:1.63cqw}
+.panel{padding:1.75cqw 2cqw;border:1px solid var(--line);border-radius:1.1cqw}
+.panel.alt{background:var(--tint);border-color:transparent}.panel h3{margin-bottom:.95cqw}
+.note-line{padding:.95cqw 1.2cqw;border-left:.35cqw solid var(--teal);font-size:1.62cqw;line-height:1.4;background:var(--tint)}
+.diagram{display:block;width:100%;height:auto;font-family:var(--sans)}.diagram text{fill:var(--ink)}
+.diagram .label{font-size:23px;font-weight:680;letter-spacing:-.03em}.diagram .sub{font-size:16px;fill:var(--muted)}
+.diagram .box{fill:var(--paper);stroke:var(--line);stroke-width:2}
+.diagram .highlight{fill:var(--tint);stroke:var(--teal);stroke-width:2}.diagram .wire{fill:none;stroke:var(--teal);stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.diagram .echo{fill:none;stroke:var(--line);stroke-width:2;stroke-dasharray:5 6}
+.full-diagram{flex:1;min-height:0;display:flex;align-items:center}.full-diagram svg{max-height:100%}
+.diagram .svg-mono{font:600 15px var(--mono);fill:var(--teal)}
+.quote{font-size:3.95cqw;line-height:1.12;letter-spacing:-.045em;font-weight:650;max-width:15ch}
+.log{background:#112e31;color:#f7f4ea;border-radius:1.05cqw;padding:1.8cqw 2cqw;display:grid;gap:1.3cqw}
+.log div+div{border-top:1px solid #466261;padding-top:1.15cqw}
+.log small,pre .comment{color:#add5c3}.log small{display:block;font:650 1.05cqw var(--mono);letter-spacing:.07em;text-transform:uppercase;margin-bottom:.5cqw}
+.log code{font-size:1.45cqw;overflow-wrap:anywhere}
+pre{background:#122e32;color:#f7f4e8;border-radius:.85cqw;padding:1.35cqw 1.55cqw;line-height:1.48;font-size:1.43cqw;white-space:pre-wrap;overflow-wrap:anywhere}
+pre .accent{color:#a6e0c1}.caption{font:550 1.15cqw var(--mono);color:var(--teal);margin-bottom:.52cqw}
+.steps{list-style:none;counter-reset:step;display:grid;gap:1.2cqw;padding:0}
+.steps li{counter-increment:step;display:grid;grid-template-columns:2.2cqw 1fr;gap:.72cqw;align-items:baseline}
+.steps li::before{content:counter(step);font:650 1.1cqw var(--mono);color:var(--teal);border:1px solid var(--line);border-radius:99px;text-align:center;padding:.22cqw}
+.action{display:inline-block;padding:.72cqw 1.2cqw;border-radius:99px;background:var(--ink);color:var(--paper);text-decoration:none;font-weight:650;font-size:1.45cqw}
+.metrics{display:grid;grid-template-columns:1fr 1fr 1fr;gap:1.5cqw}.metric{border-top:1px solid var(--line);padding-top:.95cqw}
+.metric strong{display:block;font-size:3.8cqw;letter-spacing:-.075em;line-height:1.12}
+.metric span{font-size:1.45cqw;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:1.52cqw;text-align:right;font-variant-numeric:tabular-nums}
+th,td{padding:.72cqw .35cqw;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}
+thead th{color:var(--muted);font-size:1.19cqw}tbody th{font-weight:560}
+.bar-row{display:grid;grid-template-columns:1fr;gap:.55cqw}.bar-row+.bar-row{margin-top:1.5cqw}
+.bar-row b{font-size:1.45cqw}.bar{display:flex;border-radius:.55cqw;overflow:hidden;height:4.6cqw}
+.bar span{display:grid;place-items:center;font:700 1.85cqw var(--mono);color:white;background:#166b60}.bar .w2{background:#9ad1b4;color:#103336}.bar .w3{background:#efac7e;color:#412d20}
+.chronos{display:grid;grid-template-columns:1fr 1fr;gap:1.75cqw}.chrono{border-top:2px solid var(--teal);padding-top:1.1cqw}.chrono h3{margin-bottom:.6cqw}
+.codepair{display:grid;grid-template-columns:1fr 1fr;gap:1.8cqw}
+.source{margin-top:auto;color:var(--muted);font:500 1.07cqw/1.4 var(--mono);border-top:1px solid var(--line);padding-top:.85cqw}
+.roommap{display:flex;flex-direction:column;gap:.3cqw}.roommap .small{margin-left:.5cqw}
+nav{height:60px;display:flex;align-items:center;justify-content:center;gap:8px;color:#f2f4ea;background:#0a2023;padding:0 12px}
+nav button,dialog button{background:none;color:inherit;border:1px solid #607877;border-radius:7px;padding:6px 11px;line-height:1.25;font-weight:550;font-size:14px}
+nav button:hover:enabled{background:#28474a}.counter{font:13px var(--mono);min-width:68px;text-align:center}
+nav .sep{height:19px;width:1px;background:#54706e;margin:0 4px}
+nav .arrow-btn{font-size:22px;line-height:1;padding:4px 13px}
+.progress{position:fixed;bottom:0;width:100%;height:3px;background:#294345}.progress i{display:block;height:100%;background:#8dd4b7}
+dialog{background:#f6f5ed;color:#102f32;border:1px solid #899e97;border-radius:15px;padding:26px 30px;width:min(660px,94vw);max-height:80dvh;overflow:auto;box-shadow:0 20px 90px #001b1c66}
+dialog::backdrop{background:#06191bc9}dialog header{display:flex;justify-content:space-between;align-items:center;gap:18px;margin-bottom:18px}
+dialog h2{font-size:26px}dialog button{border-color:#96aaa1}dialog p{font-size:17px;line-height:1.5;margin:10px 0}
+dialog ol{padding-left:28px}dialog li{padding:2px 0}dialog a{display:block;color:#074c45;padding:4px;text-underline-offset:3px}dialog a[aria-current]{font-weight:750}
+.mobile-flow{display:none}.sr{position:absolute;width:1px;height:1px;margin:-1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap}
+@media screen and (max-width:720px) and (orientation:portrait){
+  main{display:block;min-height:0}.deck{width:100%}.slide{aspect-ratio:auto;min-height:calc(100dvh - 58px);padding:30px 22px 35px;gap:19px;overflow:visible;font-size:18px}
+  body{padding-bottom:58px}.chapter{font-size:11px;gap:9px}.chapter::before{width:26px}h1{font-size:52px}h2{font-size:37px}h3{font-size:25px}
+  .hero,.columns,.columns.wide,.columns.narrow,.chronos,.codepair{grid-template-columns:1fr;gap:20px;flex:initial}
+  .hero{align-content:start}.hero .diagram{max-height:225px}.lead,.hero .lead{font-size:20px;max-width:none}.small,dd,.note-line{font-size:16px}
+  .fine,.source,.footline,.caption,.metric span{font-size:13px}.source,.footline{padding-top:10px}
+  .panel,.log{padding:16px;border-radius:10px}.panel h3{margin-bottom:10px}.stack,.text-list,.steps,.log{gap:14px}
+  .log small{font-size:12px}.log code{font-size:15px}.log div+div,.text-list div{padding-top:10px}.quote{font-size:38px}
+  pre{font-size:13px;padding:13px;border-radius:8px}.note-line{padding:11px;border-left-width:3px}.action{font-size:16px;padding:8px 14px}
+  .steps li{grid-template-columns:25px 1fr;gap:8px}.steps li::before{font-size:12px;padding:2px}
+  .metrics{gap:10px}.metric{padding-top:8px}.metric strong{font-size:30px}.metric span{display:block;line-height:1.2}
+  table{font-size:14px}thead th{font-size:12px}th,td{padding:7px 3px}.bar-row b{font-size:14px}.bar{height:38px}.bar span{font-size:18px}
+  .bar-row+.bar-row{margin-top:12px}.diagram.detailed{display:none}.mobile-flow{display:block;font-size:16px}.mobile-flow li+li{margin-top:8px}
+  nav{position:fixed;bottom:0;width:100%;height:56px;gap:4px;padding:0 4px}nav button{font-size:12px;padding:6px 7px}nav .sep{display:none}nav .counter{min-width:55px}.progress{z-index:1}
+}
+@page{size:320mm 180mm;margin:0}
+@media print{
+  body,main,.deck{display:block;width:320mm;height:auto;min-height:0;padding:0;background:white}
+  .js .slide:not(.current),.slide{display:flex;width:320mm;height:180mm;break-after:page;break-inside:avoid;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  .slide:last-child{break-after:auto}nav,dialog,.progress,.mobile-flow{display:none!important}
+}
+</style>
+</head>
+<body>
+<main><article class="deck" aria-label="Présentation RoomKit">
+<section class="slide dark" id="roomkit" aria-labelledby="titre">
+  <p class="chapter">RoomKit / Kubernetes</p>
+  <div class="hero">
+    <div><h1 id="titre"><span>RoomKit</span> Un agent voix et texte sur Kubernetes</h1>
+      <p class="lead">D’un échange dans le navigateur à des milliers de conversations réparties entre plusieurs pods.</p>
+    </div>
+    <svg class="diagram" viewBox="0 0 450 360" role="img" aria-label="Un message écrit et un signal vocal convergent vers une room reliée à un agent.">
+      <g fill="none" stroke="#446966" stroke-width="1">
+        <circle cx="238" cy="176" r="143"/><circle cx="238" cy="176" r="112" stroke-dasharray="2 9"/>
+      </g>
+      <g fill="none" stroke="#a7d9bd" stroke-width="3">
+        <path d="M76 91 H112 Q124 91 136 107 L173 152 M76 259 H110 Q123 259 134 244 L171 202"/>
+        <path d="M281 177 H346"/>
+      </g>
+      <g fill="#173e3f" stroke="#94c9b0" stroke-width="2">
+        <rect x="7" y="64" width="72" height="53" rx="14"/><rect x="7" y="232" width="72" height="53" rx="14"/>
+        <rect x="166" y="128" width="119" height="97" rx="22"/>
+      </g>
+      <path d="M26 84 H61 M26 94 H50" stroke="#e0efda" stroke-width="3" stroke-linecap="round"/>
+      <path d="M19 258 H24 L28 247 L34 270 L41 240 L48 275 L54 249 L59 260 H67" fill="none" stroke="#efab7d" stroke-width="3" stroke-linejoin="round"/>
+      <rect x="349" y="149" width="87" height="56" rx="14" fill="#a6d7b9"/>
+      <text x="225" y="185" text-anchor="middle" class="label">room</text>
+      <text x="393" y="184" text-anchor="middle" style="fill:#163a36;font-size:22px;font-weight:700">agent</text>
+      <g fill="#efab7d"><circle cx="138" cy="109" r="5"/><circle cx="136" cy="241" r="5"/><circle cx="320" cy="177" r="5"/></g>
+    </svg>
+  </div>
+  <div class="footline">Démo en Rust · k3s sur un portable</div>
+  <template class="notes"><p>Ouvrir avec une question simple. Si je parle au micro après avoir écrit à l’agent, comment conserve-t-il le fil ? Si cent personnes arrivent, quelle partie de l’application faut-il répliquer ? La room répond à la première question. Le déploiement et les mesures permettent d’explorer la seconde.</p></template>
+</section>
+
+<section class="slide" id="modele" aria-labelledby="modele-t">
+  <p class="chapter">Le modèle RoomKit</p><h2 id="modele-t">Une room donne un contexte commun aux canaux</h2>
+  <p class="lead">RoomKit est une bibliothèque pour construire des conversations entre personnes, agents et programmes. Ici, on utilise son implémentation Rust.</p>
+  <div class="columns wide">
+    <svg class="diagram" viewBox="0 0 590 289" role="img" aria-label="Le chat et la voix sont deux canaux de transport de la même room. L’assistant y est attaché comme canal d’intelligence.">
+      <path class="wire" d="M132 90 H164 Q178 90 192 110 L219 142 M132 210 H164 Q178 210 192 190 L219 158 M361 150 H431"/>
+      <rect class="box" x="5" y="62" width="128" height="56" rx="12"/><rect class="box" x="5" y="182" width="128" height="56" rx="12"/>
+      <rect class="highlight" x="216" y="100" width="150" height="100" rx="17"/><rect class="box" x="430" y="114" width="152" height="72" rx="12"/>
+      <g text-anchor="middle" class="label"><text x="69" y="97">Chat</text><text x="69" y="217">Voix</text><text x="291" y="146">Room</text><text x="506" y="157">Assistant</text></g>
+      <text class="sub" x="291" y="173" text-anchor="middle">historique</text>
+    </svg>
+    <dl class="text-list">
+      <div><dt>La room</dt><dd>Elle conserve les événements d’une conversation.</dd></div>
+      <div><dt>Les canaux</dt><dd>Le chat et la voix alimentent le même historique. L’assistant y lit le contexte pour répondre.</dd></div>
+      <div><dt>Un tour</dt><dd>Pour un message reçu, l’agent peut appeler un outil avant de rendre sa réponse.</dd></div>
+    </dl>
+  </div>
+  <template class="notes"><p>Montrer un onglet du navigateur. Dans cette application, ouvrir le WebSocket crée une room, puis la passerelle y attache « chat », « voice » et « assistant ». Le tour est l’unité de travail de l’exécuteur. Une room peut donc vivre pendant plusieurs tours et changer de modalité.</p><p>Le SDK fournit aussi des hooks et des permissions. La démonstration se concentre sur le routage des messages et l’exécution des agents.</p></template>
+</section>
+
+<section class="slide" id="regles" aria-labelledby="regles-t">
+  <p class="chapter">Ce que fournit la bibliothèque</p><h2 id="regles-t">Où placer une règle métier commune au chat et à la voix ?</h2>
+  <div class="columns narrow">
+    <div class="stack"><h3>Exemple de support</h3><p>Un conseiller rejoint une conversation déjà ouverte avec l’assistant. L’équipe veut contrôler les messages avant leur diffusion et permettre à un superviseur de suivre la room en lecture seule.</p></div>
+    <dl class="text-list">
+      <div><dt>Hooks</dt><dd>Un hook <code>BEFORE_BROADCAST</code> peut accepter, modifier ou bloquer un événement avant sa diffusion.</dd></div>
+      <div><dt>Permissions des canaux</dt><dd>Une liaison <code>READ_ONLY</code> permet au canal du superviseur de recevoir les événements qu’il est autorisé à voir.</dd></div>
+      <div><dt>Stockage</dt><dd>Le backend de stockage conserve les événements ordonnés par room. L’application choisit l’implémentation.</dd></div>
+    </dl>
+  </div>
+  <p class="note-line">Dans la démo k3s, on utilise le routage et l’historique en mémoire. Le superviseur et son hook illustrent une extension possible de la même room.</p>
+  <template class="notes"><p>Revenir à la raison de choisir la bibliothèque. Une transcription et un message de chat deviennent tous deux des événements que les règles de la room peuvent examiner. Un contrôle partagé peut ainsi s’appliquer aux deux entrées. Les hooks, les permissions et les backends sont des points d’extension de RoomKit.</p><p>L’exemple de support est illustratif. La démo du dépôt enchaîne le chat, la voix et le tour d’agent, sans implémenter ce superviseur. Le service Redis de la démo sert à la distribution des tours.</p></template>
+</section>
+
+<section class="slide" id="outil" aria-labelledby="outil-t">
+  <p class="chapter">L’agent en action</p><h2 id="outil-t">Une question dont on peut vérifier la réponse</h2>
+  <div class="columns">
+    <div class="stack"><blockquote class="quote">« Sur quel pod tournes-tu ? »</blockquote>
+      <p>Le modèle demande à RoomKit d’appeler <code>locate_agent</code>. L’outil renvoie le nom du pod où tourne l’exécuteur.</p>
+      <p class="small">Au micro puis au clavier, l’utilisateur retrouve le même assistant dans la même room.</p>
+    </div>
+    <div class="log" aria-label="Exemple observé lors de la répétition">
+      <div><small>Appel d’outil</small><code>locate_agent()</code></div>
+      <div><small>Résultat de l’outil</small><code>worker-594c895fb8-79zd7</code></div>
+      <div><small>Réponse observée en répétition</small><code>This turn ran on worker-594c895fb8-79zd7.</code></div>
+    </div>
+  </div>
+  <div class="source">src/worker.rs · AiTool, ToolHandler et TurnExecutor</div>
+  <template class="notes"><p>Faire le lien entre le nom affiché et la sortie de « ./demo kube get pods ». Le handler renvoie HOSTNAME, lu dans le processus de l’exécuteur. De son côté, la passerelle lit le placement dans le registre Redis. Pendant un test en mode fixture, le client vérifie que le nom annoncé par l’outil correspond à ce placement.</p><p>La phrase anglaise est celle réellement renvoyée pendant la répétition locale. La fixture demande le même outil pour chaque question.</p></template>
+</section>
+
+<section class="slide" id="parcours" aria-labelledby="parcours-t">
+  <p class="chapter">Du micro au tour d’agent</p><h2 id="parcours-t">Deux entrées, une boucle d’agent</h2>
+  <div class="full-diagram">
+    <svg class="diagram detailed" viewBox="0 0 1010 300" role="img" aria-label="Le texte arrive par WebSocket. La parole arrive par WebRTC et passe par une transcription. Tous deux entrent dans la room et déclenchent un tour d’agent. Le retour vocal ajoute la synthèse et repart sur WebRTC.">
+      <defs><marker id="flow-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#07665d" stroke-width="2"/></marker></defs>
+      <g class="wire" marker-end="url(#flow-arrow)">
+        <path d="M190 65 H426 Q450 65 463 87 L482 119"/><path d="M190 186 H230"/>
+        <path d="M406 186 H428 Q446 186 461 169 L481 147"/><path d="M607 133 H666"/><path d="M819 133 H869"/>
+        <path d="M931 168 V239 Q931 255 915 255 H423"/><path d="M235 255 H167 Q147 255 147 222"/>
+      </g>
+      <rect class="box" x="8" y="32" rx="10" width="182" height="65"/><rect class="box" x="8" y="154" rx="10" width="182" height="65"/>
+      <rect class="box" x="238" y="155" rx="10" width="168" height="62"/><rect class="highlight" x="484" y="96" rx="14" width="123" height="74"/>
+      <rect class="highlight" x="673" y="96" rx="14" width="146" height="74"/><rect class="box" x="874" y="101" rx="10" width="122" height="64"/>
+      <rect class="box" x="240" y="230" rx="10" width="172" height="52"/>
+      <g class="label" text-anchor="middle"><text x="99" y="60">Clavier</text><text x="99" y="181">Micro</text><text x="322" y="194">Transcription</text><text x="545" y="141">Room</text><text x="746" y="141">Agent</text><text x="935" y="141">Réponse</text><text x="326" y="265">Synthèse</text></g>
+      <g class="sub" text-anchor="middle"><text x="99" y="83">WebSocket</text><text x="99" y="205">WebRTC / Opus</text><text x="692" y="243">retour vocal</text></g>
+    </svg>
+    <ol class="mobile-flow"><li>Le message écrit arrive dans la room via WebSocket.</li><li>La parole arrive via WebRTC. La passerelle la transcrit et envoie le texte à la même room.</li><li>RoomKit exécute le tour et renvoie le texte. Pour un tour vocal, la passerelle synthétise aussi la réponse et la joue via WebRTC.</li></ol>
+  </div>
+  <p class="note-line">Le bouton « Terminer le tour » marque la fin de parole. La passerelle envoie la transcription à <code>process_inbound</code> exactement comme un message de chat.</p>
+  <div class="source">src/gateway.rs · src/speech.rs · web/app.js</div>
+  <template class="notes"><p>La voix est conversationnelle en mode appuyer-pour-parler. Le média circule sur une piste WebRTC bidirectionnelle et la fin de parole part sur le WebSocket. L’enregistrement accepte jusqu’à 20 secondes par tour. Le client reçoit d’abord le texte de la réponse, puis le son synthétisé.</p><p>La transcription et la synthèse sont raccordées par l’application. RoomKit fournit le backend WebRTC, la room et l’exécution du tour d’agent.</p></template>
+</section>
+
+<section class="slide" id="rust" aria-labelledby="rust-t">
+  <p class="chapter">Du modèle au code</p><h2 id="rust-t">RoomKit sait exécuter le tour dans un autre processus</h2>
+  <p class="lead">La passerelle déclare qu’un assistant participe à la room. Chaque worker annonce qu’il sait héberger cet assistant.</p>
+  <div class="codepair">
+    <div><p class="caption">Passerelle · src/gateway.rs</p>
+      <pre><span class="accent">kit.register_channel</span>(ChannelDeclaration {
+    identity: Some(AgentIdentity::default()),
+    ..ChannelDeclaration::new(
+        "assistant".parse()?
+    )
+})?;</pre></div>
+    <div><p class="caption">Worker · src/worker.rs</p>
+      <pre><span class="comment">// Modèle, outils et instructions</span>
+AiChannel::new(
+    channel, provider.clone(),
+    agent_options.clone()
+)
+
+<span class="accent">backend.serve</span>(executor.clone()).await?;</pre></div>
+  </div>
+  <p class="note-line">Le backend de tours distribué utilise Redis pour enregistrer les exécuteurs, placer les tours et ramener les résultats à la passerelle.</p>
+  <template class="notes"><p>Les blocs sont des extraits abrégés. Les deux rôles démarrent le même binaire avec des arguments différents. Dans main.rs, ils construisent un RedisTurnBackend avec le même préfixe. Côté passerelle, RoomKitOptions reçoit ce backend. Côté worker, la fabrique d’agents est fournie à TurnExecutor et « hosts » contient « assistant ».</p><p>Le code applicatif se concentre sur le transport navigateur, les branchements au fournisseur et le contenu de l’outil. La distribution des tours utilise les primitives du SDK.</p></template>
+</section>
+
+<section class="slide" id="cluster" aria-labelledby="cluster-t">
+  <p class="chapter">Le déploiement cloud native</p><h2 id="cluster-t">Où s’exécute chaque partie de la conversation ?</h2>
+  <div class="full-diagram">
+    <svg class="diagram detailed" viewBox="0 0 1100 340" role="img" aria-label="Le navigateur dialogue avec la passerelle sur WebSocket et envoie l’audio via coturn. Dans k3s, Redis relie la passerelle aux workers. La passerelle appelle OpenAI pour l’audio, et les workers l’appellent pour la génération de texte.">
+      <rect class="echo" x="184" y="18" width="677" height="307" rx="18"/>
+      <text class="svg-mono" x="207" y="46">k3s · namespace roomkit-demo</text>
+      <g class="wire">
+        <path d="M149 146 H367"/><path d="M78 178 V239 H209"/>
+        <path d="M323 239 H363 Q383 239 393 213 L412 179"/>
+        <path d="M508 145 H561 M671 145 H718"/>
+        <path d="M823 145 H933"/><path d="M436 112 V82 H969 V110"/>
+      </g>
+      <g class="box">
+        <rect x="6" y="116" width="143" height="64" rx="12"/><rect x="209" y="211" width="114" height="57" rx="10"/>
+        <rect x="561" y="116" width="110" height="61" rx="10"/><rect x="930" y="110" width="153" height="75" rx="14"/>
+      </g>
+      <rect class="highlight" x="366" y="111" width="145" height="69" rx="11"/><rect class="highlight" x="716" y="111" width="110" height="69" rx="11"/>
+      <g class="label" text-anchor="middle"><text x="77" y="155">Navigateur</text><text x="266" y="247">coturn</text><text x="439" y="153">Passerelle</text><text x="616" y="154">Redis</text><text x="771" y="154">Worker</text><text x="1007" y="154">OpenAI</text></g>
+      <g class="sub" text-anchor="middle"><text x="258" y="134">WebSocket</text><text x="105" y="266">WebRTC / TURN</text><text x="351" y="266">SRTP</text><text x="686" y="70">transcription et synthèse</text><text x="893" y="200">génération</text><text x="602" y="211">tours et résultats</text></g>
+    </svg>
+    <ul class="mobile-flow"><li>Navigateur → passerelle via WebSocket pour le texte et la signalisation.</li><li>Navigateur ↔ coturn ↔ passerelle pour l’audio WebRTC.</li><li>Passerelle ↔ Redis ↔ workers pour les tours d’agent.</li><li>Passerelle ↔ OpenAI pour l’audio. Workers ↔ OpenAI pour le modèle texte.</li></ul>
+  </div>
+  <p class="small">La passerelle et le worker sont deux Deployments indépendants. coturn relaie le média vers les IP privées des pods. En répétition, un service du cluster simule OpenAI.</p>
+  <div class="source">k8s/platform.yaml · k8s/redis.yaml · k8s/fixture.yaml</div>
+  <template class="notes"><p>Le lien WebSocket transporte le chat ainsi que l’offre et la réponse SDP. En local, le navigateur accède aux ports TCP 8080 et 3478. La piste Opus passe par TURN, puis par le réseau des pods. Chrome a confirmé un candidat ICE de type relay avec des octets envoyés et reçus.</p><p>Le média reste sur la passerelle. Redis joue le rôle de transport et de registre pour les exécuteurs. L’historique de cette démo se trouve dans la mémoire de la passerelle.</p></template>
+</section>
+<section class="slide dark" id="lancer" aria-labelledby="lancer-t">
+  <p class="chapter">Démonstration sur scène</p><h2 id="lancer-t">Un clone, une commande, une conversation</h2>
+  <div class="columns">
+    <div class="stack">
+      <div><p class="caption">Depuis le dépôt</p><pre>./demo up</pre></div>
+      <div><p class="caption">Dans un second terminal</p><pre>./demo kube get pods -w</pre></div>
+      <p class="small">Le lanceur crée k3s avec k3d, construit l’image Rust et démarre les services. Une image déjà publiée peut être fournie avec <code>IMAGE</code>.</p>
+    </div>
+    <div class="stack"><ol class="steps">
+      <li><span>Ouvrir le navigateur et demander sur quel pod tourne l’agent.</span></li>
+      <li><span>Comparer son nom avec celui du worker dans le terminal.</span></li>
+      <li><span>Connecter le micro et refaire le tour dans le même onglet.</span></li>
+    </ol><div><a class="action" href="http://127.0.0.1:8080/" target="_blank" rel="noopener">Ouvrir la démo locale ↗</a></div></div>
+  </div>
+  <div class="footline">http://127.0.0.1:8080 · namespace roomkit-demo</div>
+  <template class="notes"><p>Préparer Docker avec Buildx, kubectl, OpenSSL et curl. Le lanceur installe une copie locale de k3d si nécessaire. Préconstruire l’image avant la présentation pour éviter le délai de la première compilation. Le script de charge emploie uv.</p><p>Le mode initial est la répétition locale. Au micro, la fixture renvoie une question fixe puis une tonalité. Cliquer sur « Parler » et « Terminer le tour ». Choisir une démo OpenAI validée à l’avance pour faire entendre une réponse parlée.</p></template>
+</section>
+
+<section class="slide" id="modes" aria-labelledby="modes-t">
+  <p class="chapter">La même architecture, deux modes</p><h2 id="modes-t">Répéter hors ligne, puis parler avec OpenAI</h2>
+  <div class="columns">
+    <div class="panel alt"><h3>Répétition locale</h3>
+      <div class="stack"><p>Le service <code>fixture</code> répond aux requêtes du fournisseur. Il reconnaît un signal audible, fournit une question fixe et renvoie une tonalité de 880 Hz.</p>
+        <p class="small">WebRTC, WebSocket, Redis, l’appel d’outil et les pods fonctionnent réellement. Après installation des dépendances, aucune clé n’est requise.</p></div>
+    </div>
+    <div class="panel"><h3>Conversation réelle</h3>
+      <div class="stack"><p>OpenAI est le seul fournisseur. La passerelle demande la transcription et la synthèse. Le worker interroge le modèle texte.</p>
+        <pre><span class="comment"># OPENAI_API_KEY exportée dans le shell</span>
+MODE=openai ./demo up</pre>
+        <p class="small">La clé rejoint le Secret <code>openai</code>. Les paramètres publics sont dans la ConfigMap <code>settings</code>.</p></div>
+    </div>
+  </div>
+  <p class="note-line">Les mesures présentées ont été obtenues en mode fixture. La conversation facturée reste à valider avec la clé qui servira sur scène.</p>
+  <template class="notes"><p>La configuration du dépôt utilise gpt-5.4-mini pour le texte, gpt-transcribe pour le son entrant et gpt-audio-1.5 pour lire la réponse. CHAT_MODEL remplace le modèle texte. La clé doit avoir accès aux modèles employés.</p><p>Le script exige --live pour envoyer des requêtes facturables. Pour un essai réel en voix, ajouter --wav question.wav et utiliser un fichier PCM16 mono à 48 kHz de moins de 19 secondes.</p></template>
+</section>
+
+<section class="slide" id="placement" aria-labelledby="placement-t">
+  <p class="chapter">Passer à plusieurs répliques</p><h2 id="placement-t">Que se passe-t-il quand un worker arrive ?</h2>
+  <div class="columns wide">
+    <svg class="diagram" viewBox="0 0 585 315" role="img" aria-label="La room A conserve son worker. Une nouvelle room B peut être placée sur le worker qui vient de rejoindre le pool. Les deux rooms peuvent rester sur une même passerelle.">
+      <rect class="echo" x="16" y="25" width="216" height="268" rx="18"/><text class="svg-mono" x="39" y="56">UNE PASSERELLE</text>
+      <rect class="highlight" x="38" y="80" width="172" height="63" rx="12"/><rect class="box" x="38" y="199" width="172" height="63" rx="12"/>
+      <path class="wire" d="M210 111 H377 M210 230 H377"/>
+      <circle fill="var(--teal)" cx="290" cy="111" r="5"/><circle fill="var(--teal)" cx="290" cy="230" r="5"/>
+      <rect class="highlight" x="379" y="80" width="181" height="63" rx="12"/><rect class="box" x="379" y="199" width="181" height="63" rx="12"/>
+      <g text-anchor="middle" class="label"><text x="125" y="120">Room A</text><text x="125" y="239">Room B</text><text x="470" y="120">Worker 1</text><text x="470" y="239">Worker 2</text></g>
+      <g class="sub" text-anchor="middle"><text x="290" y="96">tours suivants</text><text x="290" y="216">premier tour</text><text x="469" y="286">nouvelle réplique</text></g>
+    </svg>
+    <dl class="text-list"><div><dt>Davantage de workers</dt><dd>RoomKit peut placer les agents des nouvelles rooms sur les exécuteurs ajoutés. Un agent déjà placé conserve son worker disponible.</dd></div>
+      <div><dt>Davantage de passerelles</dt><dd>Kubernetes peut distribuer les nouvelles connexions entre plusieurs pods. Chaque appel en cours reste attaché à sa passerelle.</dd></div></dl>
+  </div>
+  <pre>./demo kube scale deployment/worker --replicas=3
+./demo kube rollout status deployment/worker</pre>
+  <template class="notes"><p>Pour rendre le placement visible, garder l’onglet initial ouvert et créer de nouvelles conversations. Redis permet aux passerelles de découvrir les workers. Le relais TURN et les quotas du fournisseur restent des ressources communes.</p><p>Un essai distinct avec deux passerelles et trois workers a terminé 128 tours dans 64 rooms. Les deux passerelles ont reçu respectivement 57 et 7 rooms. Les workers ont terminé 44, 42 et 42 tours. Cela illustre deux décisions différentes, la répartition des connexions et le placement des tours.</p></template>
+</section>
+
+<section class="slide" id="protocole" aria-labelledby="protocole-t">
+  <p class="chapter">Mesurer le parcours utilisateur</p><h2 id="protocole-t">Un tour compte quand la réponse revient au client</h2>
+  <div class="metrics"><div class="metric"><strong>40</strong><span>rooms créées</span></div><div class="metric"><strong>8</strong><span>rooms actives au maximum</span></div><div class="metric"><strong>2</strong><span>tours par room</span></div></div>
+  <div class="chronos">
+    <div class="chrono"><h3>Chat · 30 rooms</h3><p>Le chronomètre démarre à l’envoi du texte et s’arrête à la réponse finale de la bonne room.</p></div>
+    <div class="chrono"><h3>Voix · 10 rooms</h3><p>Le client envoie du son via WebRTC. Il mesure le délai entre la fin de parole signalée et la réception d’un son audible.</p></div>
+  </div>
+  <pre>uv run scripts/load.py --rooms 40 --concurrency 8 --turns 2 --voice-percent 25</pre>
+  <p class="small">Rejouer après le passage à trois workers avec <code>--min-workers 3</code>. Le test échoue si un tour manque, si une session échoue ou si trop peu de workers participent.</p>
+  <template class="notes"><p>Le script représente une charge en boucle fermée. Chaque conversation attend la réponse avant d’envoyer son prochain tour. Le profil mixte génère 60 tours de chat et 20 tours vocaux. En voix, la fixture vérifie le signal entrant et le client recherche la tonalité de retour à 880 Hz.</p><p>Les latences d’un tour excluent la négociation ICE et la durée de la question. Le débit global inclut en revanche l’installation et la fermeture des connexions. Le JSON donne les percentiles, les erreurs, les tours par worker et les rooms par passerelle.</p></template>
+</section>
+
+<section class="slide" id="resultats" aria-labelledby="resultats-t">
+  <p class="chapter">Résultats · charge mixte en répétition</p><h2 id="resultats-t">Les trois workers ont servi des conversations</h2>
+  <p class="lead">Même scénario sur la même machine. Les deux passages ont terminé 80 tours sur 80, dont 20 vocaux.</p>
+  <div class="columns">
+    <div>
+      <div class="bar-row"><b>Un worker · tours terminés</b><div class="bar" aria-label="Worker A, 80 tours"><span style="flex:80">80</span></div></div>
+      <div class="bar-row"><b>Trois workers · tours terminés</b><div class="bar" aria-label="Workers A, B et C : 28, 26 et 26 tours"><span style="flex:28">28</span><span class="w2" style="flex:26">26</span><span class="w3" style="flex:26">26</span></div></div>
+    </div>
+    <table aria-label="Comparaison des deux passages"><thead><tr><th>Mesure client</th><th>1 worker</th><th>3 workers</th></tr></thead><tbody>
+      <tr><th>Durée totale</th><td>8,35 s</td><td>8,38 s</td></tr>
+      <tr><th>Chat · p95</th><td>14,3 ms</td><td>12,2 ms</td></tr>
+      <tr><th>Voix · p95</th><td>106,6 ms</td><td>108,4 ms</td></tr>
+    </tbody></table>
+  </div>
+  <p class="note-line">À huit conversations simultanées, la durée reste proche de 8,4 s. Ce résultat montre que la répartition fonctionne. Pour mesurer un gain de capacité, il faudrait chercher la saturation.</p>
+  <template class="notes"><p>Chaque couleur représente un exécuteur. Le générateur a vérifié le pod nommé dans le résultat d’outil et celui indiqué par la passerelle. Un p95 de 108,4 ms signifie que 95 % des 20 tours vocaux de ce passage ont reçu leur premier son audible dans ce délai. La synthèse est une tonalité locale.</p><p>Présenter ces chiffres comme des observations sur un portable. Les temps de réseau, d’inférence et les quotas d’un fournisseur réel changeraient le résultat.</p></template>
+</section>
+
+<section class="slide dark" id="hpa" aria-labelledby="hpa-t">
+  <p class="chapter">Autoscaling Kubernetes · charge texte en répétition</p><h2 id="hpa-t">Kubernetes ajoute des exécuteurs sous charge</h2>
+  <div class="metrics"><div class="metric"><strong>30 000</strong><span>tours texte terminés</span></div><div class="metric"><strong>45,01 s</strong><span>durée du passage</span></div><div class="metric"><strong>59,7 ms</strong><span>latence client au p95</span></div></div>
+  <div class="columns narrow"><div class="stack">
+      <h3>1 → 4 → 6 workers</h3><p>Six exécuteurs ont servi des tours pendant la mesure. Le HPA cible 65 % de la demande CPU, dans une plage de 1 à 8 répliques.</p>
+    </div>
+    <div class="stack"><div><p class="caption">Activer puis observer le HPA</p><pre>./demo kube apply -f k8s/hpa.yaml
+./demo kube get hpa -w</pre></div>
+      <div><p class="caption">Générer la charge dans un autre terminal</p><pre>uv run scripts/load.py --rooms 5000 \
+  --concurrency 32 --turns 6 --voice-percent 0</pre></div></div>
+  </div>
+  <div class="footline">k3s ARM64 · VM Docker de 4 vCPU · Metrics Server · modèle simulé</div>
+  <template class="notes"><p>Pour reproduire la progression observée, commencer avec un worker. Si le scénario précédent en a laissé trois, ramener le Deployment à une réplique avant d’activer le HPA. Attendre que Metrics Server fournisse des mesures. Le worker demande 100 millicœurs.</p><p>Le rapport du générateur affiche 666,57 tours par seconde sur l’ensemble du passage et zéro erreur de session. Ce test porte exclusivement sur le texte. Avec OpenAI, un worker peut attendre longtemps une réponse en utilisant peu de CPU. Pour dimensionner ce cas, observer aussi les tours en cours, la latence du fournisseur et ses quotas.</p></template>
+</section>
+
+<section class="slide" id="porter" aria-labelledby="porter-t">
+  <p class="chapter">Du portable au cluster</p><h2 id="porter-t">Que faut-il emporter sur un autre Kubernetes ?</h2>
+  <div class="columns">
+    <div class="stack"><h3>Une image et les manifestes</h3>
+      <p>Le même binaire démarre en <code>gateway</code> ou en <code>worker</code>. Le workflow manuel du dépôt prépare une image Linux AMD64 et ARM64 pour GHCR.</p>
+      <pre><span class="comment"># KUBECONFIG, IMAGE et OPENAI_API_KEY définis</span>
+MODE=openai ./demo deploy
+./demo forward</pre>
+    </div>
+    <dl class="text-list">
+      <div><dt>Accès réseau</dt><dd>Pour le navigateur, prévoir HTTPS/WSS et un relais TURN joignable. Le tunnel local suffit pour un essai privé.</dd></div>
+      <div><dt>Durée de vie des rooms</dt><dd>Cette démo garde l’historique en mémoire. Le redémarrage d’une passerelle coupe ses appels et efface leurs historiques.</dd></div>
+      <div><dt>Exposition publique</dt><dd>Ajouter un contrôle d’accès aux sessions et au relais. Dimensionner TURN, Redis et les quotas OpenAI selon la charge attendue.</dd></div>
+    </dl>
+  </div>
+  <div class="source">demo · Dockerfile · .github/workflows/image.yaml · k8s/</div>
+  <template class="notes"><p>Sur un cluster existant, ./demo deploy utilise le contexte Kubernetes courant et des Services internes. ./demo forward est destiné à un essai individuel. Pour les tests de charge distants, le README décrit l’accès aux NodePorts 30080/TCP et 30478/TCP via un tunnel SSH.</p><p>Le dépôt reste local pour cette revue. Le workflow de publication d’image peut être lancé après publication sur GitHub. Les mesures de la présentation ont été réalisées sur k3s ARM64.</p></template>
+</section>
+
+<section class="slide dark" id="conclusion" aria-labelledby="conclusion-t">
+  <p class="chapter">Retour à la conversation</p><h2 id="conclusion-t">La room reste le point de départ</h2>
+  <div class="columns">
+    <div class="stack"><blockquote class="quote">« Sur quel pod tournes-tu ? »</blockquote><p class="lead">Ouvrir une deuxième room après la mise à l’échelle. Poser la même question et regarder qui répond.</p></div>
+    <dl class="text-list"><div><dt>RoomKit</dt><dd>Relie la voix et le texte, conserve le contexte et confie le tour de l’agent à un exécuteur.</dd></div>
+      <div><dt>Kubernetes</dt><dd>Fournit de nouvelles répliques de la passerelle ou du worker, selon la ressource à augmenter.</dd></div>
+      <div><dt>La preuve côté utilisateur</dt><dd>Le nom du pod revient dans la réponse de l’agent. Le script vérifie les tours effectivement terminés.</dd></div></dl>
+  </div>
+  <div class="footline">Depuis le dépôt · ./demo up &nbsp; / &nbsp; <a href="https://www.roomkit.live/" target="_blank" rel="noopener">Site RoomKit ↗</a> &nbsp; / &nbsp; <a href="https://github.com/roomkit-live/roomkit-rs" target="_blank" rel="noopener">SDK Rust ↗</a></div>
+  <template class="notes"><p>Pour la revue du talk, reprendre le schéma du cluster et décider où passer du temps sur scène : la conversation elle-même, le placement d’une nouvelle room ou le déclenchement automatique du HPA. Le README contient les commandes pour répéter les trois moments et arrêter le cluster local avec ./demo down.</p></template>
+</section>
+</article></main>
+
+<nav aria-label="Commandes de présentation">
+  <button class="arrow-btn" id="previous" aria-label="Diapositive précédente" title="Précédente (←)">←</button>
+  <span class="counter" id="counter" aria-live="polite"></span>
+  <button class="arrow-btn" id="next" aria-label="Diapositive suivante" title="Suivante (→)">→</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button id="contents" aria-haspopup="dialog" title="Sommaire (S)">Sommaire</button>
+  <button id="notes" aria-haspopup="dialog" title="Notes de la diapositive (N)">Notes</button>
+  <button id="fullscreen" title="Plein écran (F)">Plein écran</button>
+</nav>
+<div class="progress" aria-hidden="true"><i id="progress"></i></div>
+<dialog id="popup" aria-labelledby="popup-title">
+  <header><h2 id="popup-title"></h2><button id="close" autofocus>Fermer</button></header>
+  <div id="popup-body"></div>
+</dialog>
+<script>
+"use strict";
+const slides = Array.from(document.querySelectorAll(".slide"));
+const byId = id => document.getElementById(id);
+const popup = byId("popup");
+let index = 0;
+function render() {
+  const requested = slides.findIndex(slide => "#" + slide.id === location.hash);
+  index = Math.max(0, requested);
+  slides.forEach((slide, n) => slide.classList.toggle("current", n === index));
+  const title = slides[index].querySelector("h1,h2").textContent;
+  document.title = title + " · RoomKit";
+  byId("counter").textContent = (index + 1) + " / " + slides.length;
+  byId("previous").disabled = index === 0;
+  byId("next").disabled = index === slides.length - 1;
+  byId("progress").style.width = (index + 1) / slides.length * 100 + "%";
+  window.scrollTo(0, 0);
+}
+function go(n) {
+  if (n >= 0 && n < slides.length && n !== index) location.hash = slides[n].id;
+}
+function openPanel(kind) {
+  const body = byId("popup-body");
+  body.replaceChildren();
+  if (kind === "notes") {
+    byId("popup-title").textContent = "Notes · " + (index + 1) + " / " + slides.length;
+    body.append(slides[index].querySelector("template").content.cloneNode(true));
+  } else {
+    byId("popup-title").textContent = "Sommaire";
+    const list = document.createElement("ol");
+    slides.forEach((slide, n) => {
+      const item = document.createElement("li"), link = document.createElement("a");
+      link.href = "#" + slide.id;
+      link.textContent = n === 0 ? "RoomKit · Un agent voix et texte sur Kubernetes" : slide.querySelector("h2").textContent;
+      if (n === index) link.setAttribute("aria-current", "step");
+      link.onclick = () => popup.close();
+      item.append(link); list.append(item);
+    });
+    body.append(list);
+  }
+  popup.showModal();
+}
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch { /* The browser may restrict fullscreen in an embedded preview. */ }
+}
+byId("previous").onclick = () => go(index - 1);
+byId("next").onclick = () => go(index + 1);
+byId("contents").onclick = () => openPanel("contents");
+byId("notes").onclick = () => openPanel("notes");
+byId("close").onclick = () => popup.close();
+byId("fullscreen").onclick = toggleFullscreen;
+byId("fullscreen").hidden = !document.fullscreenEnabled;
+document.addEventListener("fullscreenchange", () => {
+  byId("fullscreen").textContent = document.fullscreenElement ? "Quitter le plein écran" : "Plein écran";
+});
+popup.addEventListener("click", event => { if (event.target === popup) popup.close(); });
+document.addEventListener("keydown", event => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || popup.open) return;
+  switch (event.key.toLowerCase()) {
+    case " ":
+      if (event.target.closest("button,a")) return;
+      // Space advances when focus is on the slide.
+    case "arrowright": case "pagedown": go(index + 1); break;
+    case "arrowleft": case "pageup": go(index - 1); break;
+    case "home": go(0); break;
+    case "end": go(slides.length - 1); break;
+    case "s": openPanel("contents"); break;
+    case "n": openPanel("notes"); break;
+    case "f": if (document.fullscreenEnabled) toggleFullscreen(); break;
+    default: return;
+  }
+  event.preventDefault();
+});
+window.addEventListener("hashchange", render);
+document.documentElement.classList.add("js");
+render();
+</script>
+</body>
+</html>

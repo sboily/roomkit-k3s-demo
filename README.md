@@ -2,6 +2,8 @@
 
 Ouvre une conversation dans le navigateur et demande « Sur quel pod tournes-tu ? ». Le modèle appelle l’outil `locate_agent`, qui renvoie le nom du pod où il s’exécute. Pose la question au micro dans le même onglet. Les deux tours partagent la room, son historique et le pool d’exécuteurs Rust.
 
+[Ouvrir les diapositives HTML](presentation/index.html). Depuis un clone, ouvre ce fichier dans ton navigateur. Les flèches changent de diapositive, **S** affiche le sommaire, **N** les notes et **F** le plein écran. La présentation fonctionne hors ligne. Le lien vers la démo utilise le cluster local.
+
 ## Démarrage sur un portable
 
 Il faut Docker avec Buildx, kubectl, OpenSSL et curl. Si k3d est absent, le lanceur télécharge sa version 5.9.0 dans `.tools/` et vérifie son SHA-256. Le générateur de charge utilise `uv`. Depuis un clone du dépôt, lance la commande suivante.
