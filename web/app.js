@@ -69,10 +69,39 @@ function add(kind, who, text, image) {
     item.append(img);
   }
   log.append(item);
+  if (working) log.append(working);
   follow();
   return item;
 }
 const note = (text, extra = "") => add("meta " + extra, "", text);
+
+// While a turn runs, a bubble on the agent's side shows it working, and what on.
+let working = null;
+const doing = {
+  locate_agent: "Locating its pod",
+  switch_pod: "Switching pod",
+  generate_image: "Drawing",
+  activate_skill: "Reading the platform skill",
+  read_skill_reference: "Reading the platform skill",
+};
+function work(via, what = "Thinking") {
+  if (!working) {
+    working = document.createElement("li");
+    working.setAttribute("aria-label", "The agent is working");
+    working.innerHTML = '<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="what"></span>';
+  }
+  working.className = "working" + (via === "voice" ? " voice" : "");
+  working.querySelector(".what").textContent = what;
+  log.append(working);
+  follow();
+}
+function doingNow(what) {
+  if (working) working.querySelector(".what").textContent = what;
+}
+function rest() {
+  working?.remove();
+  working = null;
+}
 
 function kind(who) {
   if (who === "you") return "you";
@@ -150,14 +179,20 @@ socket.onmessage = async ({data}) => {
       el("route").textContent = route;
     } else if (msg.type === "message") {
       const voiced = msg.who === "you-voice" || msg.who === "voice";
+      if (msg.who === "text" && !msg.image) rest();
       if (!(voiced && settle(msg))) add(kind(msg.who), names[msg.who] ?? msg.who, msg.text, msg.image).dataset.who = msg.who;
       if (msg.who === "text" && !msg.image) flushTurn();
+    } else if (msg.type === "working") {
+      work(msg.via);
     } else if (msg.type === "tool") {
       note("tool " + msg.name);
+      doingNow(doing[msg.name] ?? "Running " + msg.name);
     } else if (msg.type === "lost") {
+      doingNow("Replaying on a live worker");
       note((msg.via === "voice" ? "voice turn" : "turn") + " lost with its worker · replaying on a live worker", "lost");
       if (msg.via !== "voice") status("A worker crashed. Replaying the turn…");
     } else if (msg.type === "turn") {
+      rest();
       if (msg.via === "voice") turned(msg);
       else {
         busy = false;
@@ -174,6 +209,7 @@ socket.onmessage = async ({data}) => {
       if (live) status("Call in progress: talk freely. Try “switch pod”.");
       else { hangup(); status("Call ended."); }
     } else if (msg.type === "error") {
+      rest();
       busy = false;
       add("error", "", problems[msg.code] ?? msg.message);
       status("");
@@ -181,7 +217,7 @@ socket.onmessage = async ({data}) => {
   } catch (error) { busy = false; status(error.message); }
   controls();
 };
-socket.onclose = () => { ready = false; hangup(); controls(); status("Session closed. Reload the page to open a new room."); };
+socket.onclose = () => { ready = false; rest(); hangup(); controls(); status("Session closed. Reload the page to open a new room."); };
 
 function pick(file) {
   picked = file;
@@ -224,7 +260,7 @@ async function submit(text) {
     el("text").value = "";
     pick(null);
     stuck = true;
-    status("Turn in progress…");
+    work("chat");
   } catch (error) { busy = false; status(error.message); controls(); }
 }
 el("composer").onsubmit = event => { event.preventDefault(); submit(el("text").value.trim()); };

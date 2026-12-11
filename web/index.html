@@ -23,15 +23,26 @@ h1{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .9rem;font:
 .pod.held{background:var(--indigo);border-color:var(--primary);color:#fff}
 main{position:relative;overflow-y:auto;overscroll-behavior:contain;padding:1.2rem clamp(1rem,4vw,2.5rem)}
 #events{list-style:none;margin:0 auto;padding:0;max-width:52rem;display:flex;flex-direction:column;gap:.75rem}
-#events li{max-width:min(36rem,88%);padding:.65rem .9rem;border-radius:14px;background:var(--surface);border:1px solid var(--line);overflow-wrap:anywhere}
+#events li{align-self:flex-start;max-width:min(36rem,88%);padding:.65rem .9rem;border-radius:14px;background:var(--surface);border:1px solid var(--line);overflow-wrap:anywhere}
 #events li.you{align-self:flex-end;background:#312e81;border-color:#4338ca}
 #events li.voice{border-color:#0e7490}
 #events li.live{opacity:.75;border-style:dashed}
 #events li.live .text::after{content:" …";color:var(--muted)}
-#events li.meta{align-self:center;max-width:none;padding:.1rem .6rem;background:none;border:none;font:.78rem/1.5 "JetBrains Mono",ui-monospace,monospace;color:var(--muted);text-align:center}
+/* Notes read as captions of the agent's side: their text lines up with the bubbles' text. */
+#events li.meta{max-width:none;padding:.1rem calc(.9rem + 1px);background:none;border:none;font:.78rem/1.5 "JetBrains Mono",ui-monospace,monospace;color:var(--muted)}
 #events li.meta+li.meta{margin-top:-.55rem}
 #events li.move{color:var(--cyan)}
 #events li.lost{color:#fca5a5}
+/* The agent at work: three dots, and what it is doing. */
+#events li.working{display:flex;align-items:center;gap:.65rem;font-size:.88rem;color:var(--muted)}
+#events li.working.voice{border-color:#0e7490}
+.dots{display:flex;gap:.28rem}
+.dots i{width:.45rem;height:.45rem;border-radius:50%;background:var(--primary);animation:wave 1.2s ease-in-out infinite}
+.working.voice .dots i{background:var(--cyan)}
+.dots i:nth-child(2){animation-delay:.15s}
+.dots i:nth-child(3){animation-delay:.3s}
+@keyframes wave{0%,60%,100%{transform:translateY(0);opacity:.35}30%{transform:translateY(-.3rem);opacity:1}}
+@media (prefers-reduced-motion:reduce){.dots i{animation:none;opacity:.7}}
 #events li.error{align-self:center;border-color:#b91c1c;background:#450a0a}
 .who{display:block;font-size:.75rem;font-weight:600;letter-spacing:.02em;color:var(--primary);margin-bottom:.15rem}
 .voice .who{color:var(--cyan)}

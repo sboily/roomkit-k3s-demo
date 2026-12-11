@@ -230,6 +230,9 @@ impl ReasoningBackend for WorkerReasoning {
             let out = lock(&self.visitors)
                 .get(room.as_str())
                 .map(|v| v.out.clone());
+            if let Some(out) = &out {
+                let _ = out.send(json!({"type":"working","via":"voice"})).await;
+            }
             let start = Instant::now();
             let ask = || {
                 placed(
